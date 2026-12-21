@@ -72,9 +72,18 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy {
 
   async migrate(): Promise<void> {
     await this.query(SCHEMA_SQL);
+    await this.query(`ALTER TABLE locations DROP CONSTRAINT IF EXISTS locations_kind_check`);
+    await this.query(
+      `ALTER TABLE locations
+       ADD CONSTRAINT locations_kind_check CHECK (kind IN ('receiving', 'storage', 'hold'))`,
+    );
     await this.query(
       `INSERT INTO schema_migrations (id) VALUES ($1) ON CONFLICT (id) DO NOTHING`,
       ['001_inbound_stock_slice'],
+    );
+    await this.query(
+      `INSERT INTO schema_migrations (id) VALUES ($1) ON CONFLICT (id) DO NOTHING`,
+      ['002_test_order_reservation'],
     );
   }
 
@@ -102,7 +111,8 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy {
     await this.query(
       `INSERT INTO locations (id, warehouse_id, code, name, kind) VALUES
         ($1, $2, $3, $4, 'receiving'),
-        ($5, $2, $6, $7, 'storage')
+        ($5, $2, $6, $7, 'storage'),
+        ($8, $2, $9, $10, 'hold')
        ON CONFLICT (id) DO NOTHING`,
       [
         SYNTHETIC.receivingLocationId,
@@ -112,6 +122,9 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy {
         SYNTHETIC.storageLocationId,
         SYNTHETIC.storageLocationCode,
         SYNTHETIC.storageLocationName,
+        SYNTHETIC.holdLocationId,
+        SYNTHETIC.holdLocationCode,
+        SYNTHETIC.holdLocationName,
       ],
     );
     await this.query(
@@ -131,11 +144,25 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy {
         SYNTHETIC.expectedQty,
       ],
     );
+    await this.query(
+      `INSERT INTO fbs_orders (id, warehouse_id, client_id, code, status)
+       VALUES ($1, $2, $3, $4, 'open')
+       ON CONFLICT (id) DO NOTHING`,
+      [SYNTHETIC.fbsOrderId, SYNTHETIC.warehouseId, SYNTHETIC.clientId, SYNTHETIC.fbsOrderCode],
+    );
+    await this.query(
+      `INSERT INTO fbs_order_lines (id, order_id, sku_id, requested_qty, reserved_qty)
+       VALUES ($1, $2, $3, $4, 0)
+       ON CONFLICT (id) DO NOTHING`,
+      [SYNTHETIC.fbsOrderLineId, SYNTHETIC.fbsOrderId, SYNTHETIC.skuId, SYNTHETIC.fbsRequestedQty],
+    );
   }
 
   async resetSyntheticState(): Promise<void> {
     assertDisposableTestDatabaseUrl(this.connectionString ?? process.env.DATABASE_URL);
-    await this.query('TRUNCATE operations, stock_balances, inbound_shipments, locations, skus, operators, clients, warehouses RESTART IDENTITY CASCADE');
+    await this.query(
+      'TRUNCATE stock_reservations, fbs_order_lines, fbs_orders, operations, stock_balances, inbound_shipments, locations, skus, operators, clients, warehouses RESTART IDENTITY CASCADE',
+    );
     await this.seed();
   }
 }

@@ -33,3 +33,35 @@ export function commandConflict(): WmsError {
     'commandId уже использован с другими параметрами. Повтор отклонён.',
   );
 }
+
+export function insufficientAvailable(): WmsError {
+  return new WmsError(
+    HttpStatus.CONFLICT,
+    'insufficient_available',
+    'Недостаточно доступного остатка для резерва. Учёт не изменён.',
+  );
+}
+
+export function stockNotReservable(): WmsError {
+  return new WmsError(
+    HttpStatus.CONFLICT,
+    'stock_not_reservable',
+    'Резервировать можно только годный размещённый остаток. Товар на приёмке или в HOLD недоступен для резерва.',
+  );
+}
+
+export function reserveQtyMismatch(): WmsError {
+  return new WmsError(
+    HttpStatus.CONFLICT,
+    'reserve_qty_mismatch',
+    'Количество резерва должно совпадать с запрошенным количеством строки заказа.',
+  );
+}
+
+export function orderAlreadyReserved(): WmsError {
+  return new WmsError(
+    HttpStatus.CONFLICT,
+    'order_already_reserved',
+    'Заказ уже зарезервирован. Повтор новой командой отклонён.',
+  );
+}

@@ -17,12 +17,33 @@ type ShipmentResponse = {
   };
 };
 
+type OrderResponse = {
+  warehouse: { code: string; name: string };
+  client: { code: string; name: string };
+  operator: { code: string; name: string };
+  order: {
+    id: string;
+    code: string;
+    status: 'open' | 'reserved';
+    line: {
+      sku: { code: string; name: string };
+      requestedQty: number;
+      reservedQty: number;
+    };
+    reservation: { commandId: string; qty: number; status: string } | null;
+    placedQty: number;
+    availableQty: number;
+  };
+};
+
 type StockResponse = {
   items: Array<{
     skuCode: string;
     locationCode: string;
     locationName: string;
     qty: number;
+    reservedQty: number;
+    availableQty: number;
   }>;
 };
 
@@ -51,20 +72,24 @@ async function readJson<T>(response: Response): Promise<T> {
 
 export default function App() {
   const [data, setData] = useState<ShipmentResponse | null>(null);
+  const [orderData, setOrderData] = useState<OrderResponse | null>(null);
   const [stock, setStock] = useState<StockResponse['items']>([]);
   const [operations, setOperations] = useState<OperationsResponse['items']>([]);
   const [actualQty, setActualQty] = useState('');
+  const [reserveResult, setReserveResult] = useState('');
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
 
   async function refresh() {
-    const [shipment, stockBody, operationsBody] = await Promise.all([
+    const [shipment, order, stockBody, operationsBody] = await Promise.all([
       readJson<ShipmentResponse>(await fetch(`${apiBase}/inbound-shipments/current`)),
+      readJson<OrderResponse>(await fetch(`${apiBase}/fbs-orders/current`)),
       readJson<StockResponse>(await fetch(`${apiBase}/stock`)),
       readJson<OperationsResponse>(await fetch(`${apiBase}/operations`)),
     ]);
     setData(shipment);
+    setOrderData(order);
     setStock(stockBody.items);
     setOperations(operationsBody.items);
   }
@@ -132,10 +157,46 @@ export default function App() {
     }
   }
 
+  async function onReserve() {
+    if (!orderData) {
+      return;
+    }
+    setBusy(true);
+    setError('');
+    setMessage('');
+    try {
+      const result = await readJson<{
+        qty: number;
+        availableQty: number;
+        replayed: boolean;
+      }>(
+        await fetch(`${apiBase}/fbs-orders/${orderData.order.id}/reserve`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            commandId: createCommandId(),
+            qty: orderData.order.line.requestedQty,
+          }),
+        }),
+      );
+      setReserveResult(
+        `Резерв ${result.qty} шт. подтверждён. Доступно после резерва: ${result.availableQty} шт.`,
+      );
+      setMessage('Остаток зарезервирован под тестовый заказ');
+      await refresh();
+    } catch (err: unknown) {
+      setReserveResult('');
+      setError(err instanceof Error ? err.message : 'Резерв отклонён');
+      await refresh().catch(() => undefined);
+    } finally {
+      setBusy(false);
+    }
+  }
+
   return (
     <main>
       <h1>RentBuild</h1>
-      <p>Тестовая приёмка и размещение</p>
+      <p>Тестовая приёмка, размещение и резерв</p>
 
       {data ? (
         <section>
@@ -178,6 +239,37 @@ export default function App() {
         <p>Загрузка поставки…</p>
       )}
 
+      <section>
+        <h2>Тестовый заказ</h2>
+        {orderData ? (
+          <>
+            <p>
+              Заказ {orderData.order.code}. Статус: {orderData.order.status}.
+            </p>
+            <p>
+              Строка SKU {orderData.order.line.sku.code}: запрошено{' '}
+              {orderData.order.line.requestedQty} шт.
+            </p>
+            <p>
+              Результат резерва:{' '}
+              {orderData.order.reservation
+                ? `${orderData.order.reservation.qty} шт., ${orderData.order.reservation.status}`
+                : 'резерв ещё не создан'}
+              .
+            </p>
+            <p>Оставшийся доступный остаток: {orderData.order.availableQty} шт.</p>
+            {orderData.order.status === 'open' ? (
+              <button type="button" onClick={onReserve} disabled={busy}>
+                Зарезервировать {orderData.order.line.requestedQty} шт.
+              </button>
+            ) : null}
+            {reserveResult ? <p className="ok">{reserveResult}</p> : null}
+          </>
+        ) : (
+          <p>Загрузка заказа…</p>
+        )}
+      </section>
+
       {message ? <p className="ok">{message}</p> : null}
       {error ? <p className="error">{error}</p> : null}
 
@@ -189,6 +281,8 @@ export default function App() {
               <th>SKU</th>
               <th>Локация</th>
               <th>Кол-во</th>
+              <th>Резерв</th>
+              <th>Доступно</th>
             </tr>
           </thead>
           <tbody>
@@ -199,6 +293,8 @@ export default function App() {
                   {item.locationName} ({item.locationCode})
                 </td>
                 <td>{item.qty}</td>
+                <td>{item.reservedQty}</td>
+                <td>{item.availableQty}</td>
               </tr>
             ))}
           </tbody>

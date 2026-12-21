@@ -35,4 +35,17 @@ export class WmsController {
   getOperations() {
     return this.wms.getOperations();
   }
+
+  @Get('fbs-orders/current')
+  getCurrentOrder() {
+    return this.wms.getCurrentOrder();
+  }
+
+  @Post('fbs-orders/:id/reserve')
+  reserve(
+    @Param('id') id: string,
+    @Body() body: { commandId?: unknown; qty?: unknown },
+  ) {
+    return this.wms.reserve(id, body ?? {});
+  }
 }

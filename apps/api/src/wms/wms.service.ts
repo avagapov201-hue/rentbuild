@@ -3,12 +3,17 @@ import { randomUUID } from 'crypto';
 import { PoolClient } from 'pg';
 import { DatabaseService } from '../db/database.service';
 import { SYNTHETIC } from '../db/ids';
+import { availableToReserve } from './availability';
 import { parseCommandId, parsePositiveInt } from './quantity';
 import {
   commandConflict,
+  insufficientAvailable,
   invalidCommand,
   invalidQuantity,
+  orderAlreadyReserved,
   quantityMismatch,
+  reserveQtyMismatch,
+  stockNotReservable,
   WmsError,
 } from './wms.errors';
 
@@ -46,6 +51,41 @@ type OperationRow = {
   created_at: Date;
 };
 
+type OrderRow = {
+  id: string;
+  code: string;
+  status: 'open' | 'reserved';
+  line_id: string;
+  sku_id: string;
+  sku_code: string;
+  sku_name: string;
+  requested_qty: number;
+  reserved_qty: number;
+  warehouse_code: string;
+  warehouse_name: string;
+  client_code: string;
+  client_name: string;
+};
+
+type ReservationRow = {
+  id: string;
+  command_id: string;
+  order_id: string;
+  order_line_id: string;
+  sku_id: string;
+  qty: number;
+  result: Record<string, unknown>;
+  created_at: Date;
+};
+
+type SkuAvailability = {
+  placedQty: number;
+  reservedQty: number;
+  availableQty: number;
+  receivingQty: number;
+  holdQty: number;
+};
+
 @Injectable()
 export class WmsService {
   constructor(private readonly db: DatabaseService) {}
@@ -65,6 +105,7 @@ export class WmsService {
 
   async getStock() {
     const result = await this.db.query<{
+      sku_id: string;
       sku_code: string;
       sku_name: string;
       location_code: string;
@@ -72,7 +113,7 @@ export class WmsService {
       location_kind: string;
       qty: number;
     }>(
-      `SELECT s.code AS sku_code, s.name AS sku_name,
+      `SELECT s.id AS sku_id, s.code AS sku_code, s.name AS sku_name,
               l.code AS location_code, l.name AS location_name, l.kind AS location_kind,
               COALESCE(b.qty, 0) AS qty
        FROM skus s
@@ -80,15 +121,39 @@ export class WmsService {
        LEFT JOIN stock_balances b ON b.sku_id = s.id AND b.location_id = l.id
        ORDER BY l.code`,
     );
+    const reservedBySku = await this.loadActiveReservedBySku(this.db.getPool());
     return {
-      items: result.rows.map((row) => ({
-        skuCode: row.sku_code,
-        skuName: row.sku_name,
-        locationCode: row.location_code,
-        locationName: row.location_name,
-        locationKind: row.location_kind,
-        qty: Number(row.qty),
-      })),
+      items: result.rows.map((row) => {
+        const qty = Number(row.qty);
+        const reservedQty =
+          row.location_kind === 'storage' ? (reservedBySku.get(row.sku_id) ?? 0) : 0;
+        return {
+          skuCode: row.sku_code,
+          skuName: row.sku_name,
+          locationCode: row.location_code,
+          locationName: row.location_name,
+          locationKind: row.location_kind,
+          qty,
+          reservedQty,
+          availableQty:
+            row.location_kind === 'storage' ? availableToReserve(qty, reservedQty) : 0,
+        };
+      }),
+    };
+  }
+
+  async getCurrentOrder() {
+    const order = await this.loadOrder(this.db.getPool(), SYNTHETIC.fbsOrderId);
+    if (!order) {
+      throw new WmsError(HttpStatus.NOT_FOUND, 'order_not_found', 'Тестовый заказ не найден');
+    }
+    const availability = await this.loadSkuAvailability(this.db.getPool(), order.sku_id);
+    const reservation = await this.loadActiveReservation(this.db.getPool(), order.id);
+    return {
+      warehouse: { code: order.warehouse_code, name: order.warehouse_name },
+      client: { code: order.client_code, name: order.client_name },
+      operator: { code: SYNTHETIC.operatorCode, name: SYNTHETIC.operatorName },
+      order: this.toOrderDto(order, availability, reservation),
     };
   }
 
@@ -284,6 +349,85 @@ export class WmsService {
     });
   }
 
+  async reserve(orderId: string, body: { commandId?: unknown; qty?: unknown }) {
+    const commandId = parseCommandId(body.commandId);
+    if (!commandId) {
+      throw invalidCommand();
+    }
+    const qty = parsePositiveInt(body.qty);
+    if (qty === null) {
+      throw invalidQuantity();
+    }
+
+    return this.db.withTransaction(async (client) => {
+      const replay = await this.replayReservationIfMatching(client, {
+        commandId,
+        orderId,
+        qty,
+      });
+      if (replay) {
+        return replay;
+      }
+
+      const inboundReuse = await this.findOperation(client, commandId);
+      if (inboundReuse) {
+        throw commandConflict();
+      }
+
+      const order = await this.lockOrder(client, orderId);
+      if (!order) {
+        throw new WmsError(HttpStatus.NOT_FOUND, 'order_not_found', 'Заказ не найден');
+      }
+      await client.query(`SELECT id FROM skus WHERE id = $1 FOR UPDATE`, [order.sku_id]);
+      if (order.status !== 'open') {
+        throw orderAlreadyReserved();
+      }
+      if (qty !== order.requested_qty) {
+        throw reserveQtyMismatch();
+      }
+
+      const availability = await this.loadSkuAvailability(client, order.sku_id, true);
+      if (availability.placedQty <= 0 && (availability.receivingQty > 0 || availability.holdQty > 0)) {
+        throw stockNotReservable();
+      }
+      if (qty > availability.availableQty) {
+        throw insufficientAvailable();
+      }
+
+      await client.query(
+        `UPDATE fbs_order_lines SET reserved_qty = $2 WHERE id = $1`,
+        [order.line_id, qty],
+      );
+      await client.query(`UPDATE fbs_orders SET status = 'reserved' WHERE id = $1`, [order.id]);
+
+      const remainingAvailable = availableToReserve(availability.placedQty, availability.reservedQty + qty);
+      const result = {
+        commandId,
+        type: 'reserve' as const,
+        orderId: order.id,
+        orderCode: order.code,
+        skuCode: order.sku_code,
+        requestedQty: order.requested_qty,
+        qty,
+        reservedQty: qty,
+        availableQty: remainingAvailable,
+        status: 'reserved',
+        replayed: false,
+      };
+
+      await this.insertReservation(client, {
+        commandId,
+        orderId: order.id,
+        orderLineId: order.line_id,
+        skuId: order.sku_id,
+        qty,
+        result,
+      });
+
+      return result;
+    });
+  }
+
   private async loadShipment(
     executor: { query: PoolClient['query'] },
     shipmentId: string,
@@ -330,6 +474,10 @@ export class WmsService {
       qty: number;
     },
   ): Promise<Record<string, unknown> | null> {
+    const reserved = await this.findReservation(client, expected.commandId);
+    if (reserved) {
+      throw commandConflict();
+    }
     const existing = await this.findOperation(client, expected.commandId);
     if (!existing) {
       return null;
@@ -426,6 +574,201 @@ export class WmsService {
       }
       throw error;
     }
+  }
+
+  private async loadOrder(
+    executor: { query: PoolClient['query'] },
+    orderId: string,
+  ): Promise<OrderRow | null> {
+    const result = await executor.query<OrderRow>(
+      `SELECT o.id, o.code, o.status, l.id AS line_id, l.sku_id, sku.code AS sku_code, sku.name AS sku_name,
+              l.requested_qty, l.reserved_qty,
+              w.code AS warehouse_code, w.name AS warehouse_name,
+              c.code AS client_code, c.name AS client_name
+       FROM fbs_orders o
+       JOIN fbs_order_lines l ON l.order_id = o.id
+       JOIN skus sku ON sku.id = l.sku_id
+       JOIN warehouses w ON w.id = o.warehouse_id
+       JOIN clients c ON c.id = o.client_id
+       WHERE o.id = $1`,
+      [orderId],
+    );
+    return result.rows[0] ?? null;
+  }
+
+  private async lockOrder(client: PoolClient, orderId: string): Promise<OrderRow | null> {
+    await client.query(`SELECT id FROM fbs_orders WHERE id = $1 FOR UPDATE`, [orderId]);
+    return this.loadOrder(client, orderId);
+  }
+
+  private async findReservation(
+    executor: { query: PoolClient['query'] },
+    commandId: string,
+  ): Promise<ReservationRow | null> {
+    const result = await executor.query<ReservationRow>(
+      `SELECT id, command_id, order_id, order_line_id, sku_id, qty, result, created_at
+       FROM stock_reservations WHERE command_id = $1`,
+      [commandId],
+    );
+    return result.rows[0] ?? null;
+  }
+
+  private async replayReservationIfMatching(
+    client: PoolClient,
+    expected: { commandId: string; orderId: string; qty: number },
+  ): Promise<Record<string, unknown> | null> {
+    const existing = await this.findReservation(client, expected.commandId);
+    if (!existing) {
+      return null;
+    }
+    if (existing.order_id !== expected.orderId || Number(existing.qty) !== expected.qty) {
+      throw commandConflict();
+    }
+    return { ...existing.result, replayed: true };
+  }
+
+  private async loadActiveReservedBySku(
+    executor: { query: PoolClient['query'] },
+  ): Promise<Map<string, number>> {
+    const result = await executor.query<{ sku_id: string; qty: string | number }>(
+      `SELECT sku_id, COALESCE(SUM(qty), 0) AS qty
+       FROM stock_reservations
+       WHERE status = 'active'
+       GROUP BY sku_id`,
+    );
+    return new Map(result.rows.map((row) => [row.sku_id, Number(row.qty)]));
+  }
+
+  private async loadActiveReservation(
+    executor: { query: PoolClient['query'] },
+    orderId: string,
+  ): Promise<ReservationRow | null> {
+    const result = await executor.query<ReservationRow>(
+      `SELECT id, command_id, order_id, order_line_id, sku_id, qty, result, created_at
+       FROM stock_reservations
+       WHERE order_id = $1 AND status = 'active'
+       ORDER BY created_at ASC, id ASC
+       LIMIT 1`,
+      [orderId],
+    );
+    return result.rows[0] ?? null;
+  }
+
+  private async loadSkuAvailability(
+    executor: { query: PoolClient['query'] },
+    skuId: string,
+    lockRows = false,
+  ): Promise<SkuAvailability> {
+    if (lockRows) {
+      await executor.query(
+        `SELECT b.sku_id
+         FROM stock_balances b
+         JOIN locations l ON l.id = b.location_id
+         WHERE b.sku_id = $1
+         FOR UPDATE OF b`,
+        [skuId],
+      );
+    }
+    const balances = await executor.query<{ kind: string; qty: number }>(
+      `SELECT l.kind, COALESCE(b.qty, 0) AS qty
+       FROM locations l
+       LEFT JOIN stock_balances b ON b.location_id = l.id AND b.sku_id = $1`,
+      [skuId],
+    );
+    let placedQty = 0;
+    let receivingQty = 0;
+    let holdQty = 0;
+    for (const row of balances.rows) {
+      const qty = Number(row.qty);
+      if (row.kind === 'storage') {
+        placedQty += qty;
+      } else if (row.kind === 'receiving') {
+        receivingQty += qty;
+      } else if (row.kind === 'hold') {
+        holdQty += qty;
+      }
+    }
+    const reserved = await executor.query<{ qty: string | number }>(
+      `SELECT COALESCE(SUM(qty), 0) AS qty
+       FROM stock_reservations
+       WHERE sku_id = $1 AND status = 'active'`,
+      [skuId],
+    );
+    const reservedQty = Number(reserved.rows[0]?.qty ?? 0);
+    return {
+      placedQty,
+      reservedQty,
+      availableQty: availableToReserve(placedQty, reservedQty),
+      receivingQty,
+      holdQty,
+    };
+  }
+
+  private async insertReservation(
+    client: PoolClient,
+    input: {
+      commandId: string;
+      orderId: string;
+      orderLineId: string;
+      skuId: string;
+      qty: number;
+      result: Record<string, unknown>;
+    },
+  ): Promise<void> {
+    try {
+      await client.query(
+        `INSERT INTO stock_reservations (
+           id, command_id, order_id, order_line_id, sku_id, qty, operator_id, status, result
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, 'active', $8::jsonb)`,
+        [
+          randomUUID(),
+          input.commandId,
+          input.orderId,
+          input.orderLineId,
+          input.skuId,
+          input.qty,
+          SYNTHETIC.operatorId,
+          JSON.stringify(input.result),
+        ],
+      );
+    } catch (error) {
+      const pgError = error as { code?: string };
+      if (pgError.code === '23505') {
+        throw new WmsError(
+          HttpStatus.CONFLICT,
+          'duplicate_command',
+          'Команда уже обрабатывается. Повторите запрос.',
+        );
+      }
+      throw error;
+    }
+  }
+
+  private toOrderDto(
+    order: OrderRow,
+    availability: SkuAvailability,
+    reservation: ReservationRow | null,
+  ) {
+    return {
+      id: order.id,
+      code: order.code,
+      status: order.status,
+      line: {
+        id: order.line_id,
+        sku: { id: order.sku_id, code: order.sku_code, name: order.sku_name },
+        requestedQty: Number(order.requested_qty),
+        reservedQty: Number(order.reserved_qty),
+      },
+      reservation: reservation
+        ? {
+            commandId: reservation.command_id,
+            qty: Number(reservation.qty),
+            status: 'active',
+          }
+        : null,
+      placedQty: availability.placedQty,
+      availableQty: availability.availableQty,
+    };
   }
 
   private toShipmentDto(shipment: ShipmentRow) {
