@@ -2,6 +2,8 @@
 
 Минимальный запускаемый каркас: React + TypeScript (web), NestJS + TypeScript (API), PostgreSQL как целевая БД.
 
+Сейчас web — это React web shell в браузере. Installable/offline Android PWA в этом каркасе нет.
+
 Складская модель WMS, Ozon и 1С:WMS не входят в этот каркас.
 
 ## Требования
@@ -17,7 +19,21 @@
 npm install
 ```
 
-Скопируйте `.env.example` в `.env` и задайте локальные значения. Не используйте production-секреты.
+Корневой `package-lock.json` фиксирует зависимости npm workspaces (`apps/api`, `apps/web`).
+
+## Локальные переменные окружения
+
+Схема для локальной разработки:
+
+1. Скопируйте `.env.example` в `.env`, если нужно переопределить локальные placeholder-значения PostgreSQL.
+2. Docker Compose читает `.env` из корня проекта и подставляет `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB` и `POSTGRES_PORT`. Если `.env` нет, Compose использует те же local-dev placeholders из `docker-compose.yml`.
+3. Команды `npm run build`, `npm test`, `npm run dev:api` и `npm run dev:web` файл `.env` не читают.
+4. API слушает `PORT` только если переменная уже задана в окружении процесса; иначе используется `3000`.
+5. `DATABASE_URL` в `.env.example` сейчас не используется.
+
+Значения `rentbuild` / `rentbuild` — статические local-dev placeholders, не production-секреты. Не подставляйте реальные секреты.
+
+API в этом каркасе к PostgreSQL ещё не подключается: БД подготовлена как целевое окружение.
 
 ## Сборка и тесты
 
@@ -38,7 +54,7 @@ npm run dev:web
 
 ## PostgreSQL
 
-Локальная БД (placeholder-учётка только для разработки):
+Локальная БД публикуется только на loopback `127.0.0.1:5432`.
 
 ```bash
 docker compose up -d postgres
@@ -50,8 +66,6 @@ docker compose exec postgres pg_isready -U rentbuild -d rentbuild
 ```bash
 docker compose down
 ```
-
-API в этом каркасе к PostgreSQL ещё не подключается: БД подготовлена как целевое окружение.
 
 ## Docker-вариант команд
 
