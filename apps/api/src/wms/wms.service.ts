@@ -5,6 +5,7 @@ import { DatabaseService } from '../db/database.service';
 import { SYNTHETIC } from '../db/ids';
 import { parseCommandId, parsePositiveInt } from './quantity';
 import {
+  commandConflict,
   invalidCommand,
   invalidQuantity,
   quantityMismatch,
@@ -135,9 +136,14 @@ export class WmsService {
     }
 
     return this.db.withTransaction(async (client) => {
-      const replay = await this.findOperation(client, commandId);
+      const replay = await this.replayIfMatching(client, {
+        commandId,
+        type: 'receive',
+        shipmentId,
+        qty: actualQty,
+      });
       if (replay) {
-        return { ...replay.result, replayed: true };
+        return replay;
       }
 
       const shipment = await this.lockShipment(client, shipmentId);
@@ -201,9 +207,14 @@ export class WmsService {
     }
 
     return this.db.withTransaction(async (client) => {
-      const replay = await this.findOperation(client, commandId);
+      const replay = await this.replayIfMatching(client, {
+        commandId,
+        type: 'putaway',
+        shipmentId,
+        qty,
+      });
       if (replay) {
-        return { ...replay.result, replayed: true };
+        return replay;
       }
 
       const shipment = await this.lockShipment(client, shipmentId);
@@ -308,6 +319,29 @@ export class WmsService {
       [commandId],
     );
     return result.rows[0] ?? null;
+  }
+
+  private async replayIfMatching(
+    client: PoolClient,
+    expected: {
+      commandId: string;
+      type: 'receive' | 'putaway';
+      shipmentId: string;
+      qty: number;
+    },
+  ): Promise<Record<string, unknown> | null> {
+    const existing = await this.findOperation(client, expected.commandId);
+    if (!existing) {
+      return null;
+    }
+    if (
+      existing.type !== expected.type ||
+      existing.shipment_id !== expected.shipmentId ||
+      Number(existing.qty) !== expected.qty
+    ) {
+      throw commandConflict();
+    }
+    return { ...existing.result, replayed: true };
   }
 
   private async lockStock(client: PoolClient, skuId: string, locationId: string): Promise<number> {

@@ -25,3 +25,11 @@ export function quantityMismatch(): WmsError {
     'Фактическое количество не совпадает с ожидаемым. Подтверждение отклонено.',
   );
 }
+
+export function commandConflict(): WmsError {
+  return new WmsError(
+    HttpStatus.CONFLICT,
+    'command_conflict',
+    'commandId уже использован с другими параметрами. Повтор отклонён.',
+  );
+}

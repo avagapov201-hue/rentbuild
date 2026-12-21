@@ -3,6 +3,7 @@ import { Test } from '@nestjs/testing';
 import request from 'supertest';
 import { AppModule } from '../app.module';
 import { DatabaseService } from '../db/database.service';
+import { assertDisposableTestDatabaseUrl } from '../db/disposable-database-url';
 import { SYNTHETIC } from '../db/ids';
 
 describe('inbound receive and putaway', () => {
@@ -10,9 +11,7 @@ describe('inbound receive and putaway', () => {
   let db: DatabaseService;
 
   beforeAll(async () => {
-    if (!process.env.DATABASE_URL) {
-      throw new Error('DATABASE_URL is required for PostgreSQL integration tests');
-    }
+    assertDisposableTestDatabaseUrl(process.env.DATABASE_URL);
 
     const moduleRef = await Test.createTestingModule({
       imports: [AppModule],
@@ -28,7 +27,9 @@ describe('inbound receive and putaway', () => {
   });
 
   afterAll(async () => {
-    await app.close();
+    if (app) {
+      await app.close();
+    }
   });
 
   async function stockByLocation(): Promise<Record<string, number>> {
@@ -141,6 +142,67 @@ describe('inbound receive and putaway', () => {
     });
     const journal = await request(app.getHttpServer()).get('/operations').expect(200);
     expect(journal.body.items).toHaveLength(0);
+  });
+
+  it('returns 409 when the same commandId is reused with a different type or payload', async () => {
+    const commandId = 'cmd-shared-conflict';
+    await request(app.getHttpServer())
+      .post(`/inbound-shipments/${SYNTHETIC.shipmentId}/receive`)
+      .send({ commandId, actualQty: SYNTHETIC.expectedQty })
+      .expect(201);
+
+    const putawayReuse = await request(app.getHttpServer())
+      .post(`/inbound-shipments/${SYNTHETIC.shipmentId}/putaway`)
+      .send({ commandId, qty: SYNTHETIC.expectedQty })
+      .expect(409);
+    expect(putawayReuse.body.error).toBe('command_conflict');
+    expect(await stockByLocation()).toEqual({
+      'LOC-RECEIVING': SYNTHETIC.expectedQty,
+      'LOC-STORAGE-A': 0,
+    });
+
+    const qtyReuse = await request(app.getHttpServer())
+      .post(`/inbound-shipments/${SYNTHETIC.shipmentId}/receive`)
+      .send({ commandId, actualQty: SYNTHETIC.expectedQty + 1 })
+      .expect(409);
+    expect(qtyReuse.body.error).toBe('command_conflict');
+    expect(await stockByLocation()).toEqual({
+      'LOC-RECEIVING': SYNTHETIC.expectedQty,
+      'LOC-STORAGE-A': 0,
+    });
+
+    const otherShipment = await request(app.getHttpServer())
+      .post('/inbound-shipments/88888888-8888-4888-8888-888888888888/receive')
+      .send({ commandId, actualQty: SYNTHETIC.expectedQty })
+      .expect(409);
+    expect(otherShipment.body.error).toBe('command_conflict');
+
+    const journalAfterReceive = await request(app.getHttpServer()).get('/operations').expect(200);
+    expect(journalAfterReceive.body.items).toHaveLength(1);
+
+    await request(app.getHttpServer())
+      .post(`/inbound-shipments/${SYNTHETIC.shipmentId}/putaway`)
+      .send({ commandId: 'cmd-putaway-conflict', qty: SYNTHETIC.expectedQty })
+      .expect(201);
+
+    const putawayQtyReuse = await request(app.getHttpServer())
+      .post(`/inbound-shipments/${SYNTHETIC.shipmentId}/putaway`)
+      .send({ commandId: 'cmd-putaway-conflict', qty: SYNTHETIC.expectedQty - 1 })
+      .expect(409);
+    expect(putawayQtyReuse.body.error).toBe('command_conflict');
+
+    const receiveReuse = await request(app.getHttpServer())
+      .post(`/inbound-shipments/${SYNTHETIC.shipmentId}/receive`)
+      .send({ commandId: 'cmd-putaway-conflict', actualQty: SYNTHETIC.expectedQty })
+      .expect(409);
+    expect(receiveReuse.body.error).toBe('command_conflict');
+
+    expect(await stockByLocation()).toEqual({
+      'LOC-RECEIVING': 0,
+      'LOC-STORAGE-A': SYNTHETIC.expectedQty,
+    });
+    const journal = await request(app.getHttpServer()).get('/operations').expect(200);
+    expect(journal.body.items).toHaveLength(2);
   });
 
   it('rejects a quantity mismatch and leaves inventory unchanged', async () => {

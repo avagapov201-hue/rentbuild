@@ -97,7 +97,7 @@ npm run dev:web
 
 ## Сборка и тесты
 
-Интеграционные тесты API работают только с отдельной disposable БД на порту `55432`. Не запускайте их на существующей локальной БД `5432` и не используйте production-базу.
+Интеграционные тесты API работают только при явном disposable `DATABASE_URL`: loopback-хост, порт `55432`, база `rentbuild_test`. Любой другой адрес, включая локальную БД `5432` и `host.docker.internal`, отклоняется до подключения и до `TRUNCATE`. Не запускайте их на существующей локальной БД и не используйте production-базу.
 
 ```bash
 docker compose -f docker-compose.test.yml up -d
@@ -137,10 +137,18 @@ docker compose -f docker-compose.test.yml down
 
 ## Docker-вариант команд
 
-Если npm на хосте недоступен, команды можно выполнить в `node:24-alpine`. Для `npm test` контейнеру нужен доступ к disposable PostgreSQL, например через `host.docker.internal:55432`.
+Если npm на хосте недоступен, команды можно выполнить в `node:24-alpine`. Для `npm test` процесс должен видеть disposable PostgreSQL как loopback `:55432`, потому что другие хосты guard отклоняет до подключения.
 
 ```bash
 docker run --rm -v "%CD%:/work" -w /work node:24-alpine npm ci
 docker run --rm -v "%CD%:/work" -w /work node:24-alpine npm run build
-docker run --rm -v "%CD%:/work" -w /work -e DATABASE_URL=postgresql://rentbuild:rentbuild@host.docker.internal:55432/rentbuild_test node:24-alpine npm test
 ```
+
+На хосте с npm:
+
+```bash
+set DATABASE_URL=postgresql://rentbuild:rentbuild@127.0.0.1:55432/rentbuild_test
+npm test
+```
+
+Если тесты запускаются внутри контейнера, сначала пробросьте тот же loopback-порт внутрь процесса, затем задайте loopback URL. `host.docker.internal` для тестов не подходит.

@@ -1,11 +1,13 @@
 import { Injectable, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { Pool, PoolClient, QueryResult, QueryResultRow } from 'pg';
+import { assertDisposableTestDatabaseUrl } from './disposable-database-url';
 import { SCHEMA_SQL } from './schema';
 import { SYNTHETIC } from './ids';
 
 @Injectable()
 export class DatabaseService implements OnModuleInit, OnModuleDestroy {
   private pool: Pool | null = null;
+  private connectionString: string | null = null;
 
   async onModuleInit(): Promise<void> {
     await this.connect();
@@ -32,6 +34,7 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy {
     if (!connectionString) {
       throw new Error('DATABASE_URL is required');
     }
+    this.connectionString = connectionString;
     this.pool = new Pool({ connectionString });
     await this.pool.query('SELECT 1');
   }
@@ -42,6 +45,7 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy {
     }
     await this.pool.end();
     this.pool = null;
+    this.connectionString = null;
   }
 
   async query<T extends QueryResultRow = QueryResultRow>(
@@ -130,6 +134,7 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy {
   }
 
   async resetSyntheticState(): Promise<void> {
+    assertDisposableTestDatabaseUrl(this.connectionString ?? process.env.DATABASE_URL);
     await this.query('TRUNCATE operations, stock_balances, inbound_shipments, locations, skus, operators, clients, warehouses RESTART IDENTITY CASCADE');
     await this.seed();
   }
