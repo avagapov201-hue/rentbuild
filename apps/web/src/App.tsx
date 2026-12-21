@@ -1,4 +1,5 @@
 import { useEffect, useState, type FormEvent } from 'react';
+import { createCommandId } from './command-id';
 
 type ShipmentResponse = {
   warehouse: { code: string; name: string };
@@ -88,7 +89,7 @@ export default function App() {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            commandId: crypto.randomUUID(),
+            commandId: createCommandId(),
             actualQty: Number(actualQty),
           }),
         }),
@@ -116,7 +117,7 @@ export default function App() {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            commandId: crypto.randomUUID(),
+            commandId: createCommandId(),
             qty: data.shipment.receivedQty,
           }),
         }),
