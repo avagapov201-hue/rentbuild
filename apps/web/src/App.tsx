@@ -1,8 +1,225 @@
+import { useEffect, useState, type FormEvent } from 'react';
+
+type ShipmentResponse = {
+  warehouse: { code: string; name: string };
+  client: { code: string; name: string };
+  operator: { code: string; name: string };
+  shipment: {
+    id: string;
+    code: string;
+    status: 'prepared' | 'received' | 'putaway_complete';
+    expectedQty: number;
+    receivedQty: number | null;
+    sku: { code: string; name: string };
+    receivingLocation: { code: string; name: string };
+    targetLocation: { code: string; name: string };
+  };
+};
+
+type StockResponse = {
+  items: Array<{
+    skuCode: string;
+    locationCode: string;
+    locationName: string;
+    qty: number;
+  }>;
+};
+
+type OperationsResponse = {
+  items: Array<{
+    id: string;
+    commandId: string;
+    type: string;
+    qty: number;
+    skuCode: string;
+    fromLocationCode: string | null;
+    toLocationCode: string | null;
+    createdAt: string;
+  }>;
+};
+
+const apiBase = '/api';
+
+async function readJson<T>(response: Response): Promise<T> {
+  const body = (await response.json()) as T & { message?: string };
+  if (!response.ok) {
+    throw new Error(body.message ?? `Ошибка ${response.status}`);
+  }
+  return body;
+}
+
 export default function App() {
+  const [data, setData] = useState<ShipmentResponse | null>(null);
+  const [stock, setStock] = useState<StockResponse['items']>([]);
+  const [operations, setOperations] = useState<OperationsResponse['items']>([]);
+  const [actualQty, setActualQty] = useState('');
+  const [message, setMessage] = useState('');
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  async function refresh() {
+    const [shipment, stockBody, operationsBody] = await Promise.all([
+      readJson<ShipmentResponse>(await fetch(`${apiBase}/inbound-shipments/current`)),
+      readJson<StockResponse>(await fetch(`${apiBase}/stock`)),
+      readJson<OperationsResponse>(await fetch(`${apiBase}/operations`)),
+    ]);
+    setData(shipment);
+    setStock(stockBody.items);
+    setOperations(operationsBody.items);
+  }
+
+  useEffect(() => {
+    refresh().catch((err: unknown) => {
+      setError(err instanceof Error ? err.message : 'Не удалось загрузить данные');
+    });
+  }, []);
+
+  async function onReceive(event: FormEvent) {
+    event.preventDefault();
+    if (!data) {
+      return;
+    }
+    setBusy(true);
+    setError('');
+    setMessage('');
+    try {
+      await readJson(
+        await fetch(`${apiBase}/inbound-shipments/${data.shipment.id}/receive`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            commandId: crypto.randomUUID(),
+            actualQty: Number(actualQty),
+          }),
+        }),
+      );
+      setMessage('Приёмка подтверждена');
+      await refresh();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Приёмка отклонена');
+      await refresh().catch(() => undefined);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function onPutaway() {
+    if (!data || data.shipment.receivedQty === null) {
+      return;
+    }
+    setBusy(true);
+    setError('');
+    setMessage('');
+    try {
+      await readJson(
+        await fetch(`${apiBase}/inbound-shipments/${data.shipment.id}/putaway`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            commandId: crypto.randomUUID(),
+            qty: data.shipment.receivedQty,
+          }),
+        }),
+      );
+      setMessage('Товар размещён в ячейке хранения');
+      await refresh();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Размещение отклонено');
+      await refresh().catch(() => undefined);
+    } finally {
+      setBusy(false);
+    }
+  }
+
   return (
     <main>
       <h1>RentBuild</h1>
-      <p>Web client skeleton</p>
+      <p>Тестовая приёмка и размещение</p>
+
+      {data ? (
+        <section>
+          <h2>Поставка {data.shipment.code}</h2>
+          <p>
+            Склад: {data.warehouse.name}. Клиент: {data.client.name}. Оператор:{' '}
+            {data.operator.name}.
+          </p>
+          <p>
+            SKU {data.shipment.sku.code}: ожидается {data.shipment.expectedQty} шт.
+          </p>
+          <p>
+            Статус: {data.shipment.status}. Приёмка: {data.shipment.receivingLocation.name}.
+            Хранение: {data.shipment.targetLocation.name}.
+          </p>
+
+          {data.shipment.status === 'prepared' ? (
+            <form onSubmit={onReceive}>
+              <label>
+                Фактическое количество
+                <input
+                  inputMode="numeric"
+                  value={actualQty}
+                  onChange={(event) => setActualQty(event.target.value)}
+                />
+              </label>
+              <button type="submit" disabled={busy}>
+                Подтвердить приёмку
+              </button>
+            </form>
+          ) : null}
+
+          {data.shipment.status === 'received' ? (
+            <button type="button" onClick={onPutaway} disabled={busy}>
+              Переместить в {data.shipment.targetLocation.code}
+            </button>
+          ) : null}
+        </section>
+      ) : (
+        <p>Загрузка поставки…</p>
+      )}
+
+      {message ? <p className="ok">{message}</p> : null}
+      {error ? <p className="error">{error}</p> : null}
+
+      <section>
+        <h2>Остаток по локациям</h2>
+        <table>
+          <thead>
+            <tr>
+              <th>SKU</th>
+              <th>Локация</th>
+              <th>Кол-во</th>
+            </tr>
+          </thead>
+          <tbody>
+            {stock.map((item) => (
+              <tr key={`${item.skuCode}-${item.locationCode}`}>
+                <td>{item.skuCode}</td>
+                <td>
+                  {item.locationName} ({item.locationCode})
+                </td>
+                <td>{item.qty}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </section>
+
+      <section>
+        <h2>Журнал подтверждённых операций</h2>
+        {operations.length === 0 ? (
+          <p>Подтверждённых операций пока нет.</p>
+        ) : (
+          <ul>
+            {operations.map((item) => (
+              <li key={item.id}>
+                {item.type}: {item.skuCode}, {item.qty} шт.
+                {item.fromLocationCode ? `, из ${item.fromLocationCode}` : ''}
+                {item.toLocationCode ? `, в ${item.toLocationCode}` : ''}
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
     </main>
   );
 }

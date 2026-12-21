@@ -1,58 +1,55 @@
 # RentBuild
 
-Минимальный запускаемый каркас: React + TypeScript (web), NestJS + TypeScript (API), PostgreSQL как целевая БД.
+Первый функциональный срез WMS: тестовая входящая поставка → приёмка → размещение в ячейку → просмотр остатка и журнала операций.
 
-Сейчас web — это React web shell в браузере. Installable/offline Android PWA в этом каркасе нет.
+Web — React-клиент в браузере, пригодный для Android-браузера. Installable/offline PWA нет.
 
-Складская модель WMS, Ozon и 1С:WMS не входят в этот каркас.
+В срезе нет резервов, заказов, отбора, отгрузки, Ozon/1С, полноценной авторизации и нескольких складов.
 
 ## Требования
 
 - Node.js 20+ и npm
-- Docker (для локального PostgreSQL)
+- Docker (локальный PostgreSQL и disposable БД для тестов)
 
 На хосте без npm можно выполнить те же команды в контейнере `node:24-alpine`.
+
+## Синтетические данные
+
+При старте API создаёт только фиктивные записи:
+
+- склад `WH-TEST`
+- клиент `CLIENT-TEST`
+- оператор `OP-TEST`
+- SKU `SKU-TEST-001`
+- локации `LOC-RECEIVING` (приёмка) и `LOC-STORAGE-A` (хранение)
+- поставка `INB-TEST-001` с ожидаемым количеством `10`
+
+Не подставляйте production-данные и настоящие секреты.
 
 ## Установка
 
 ```bash
-npm install
+npm ci
 ```
 
 Корневой `package-lock.json` фиксирует зависимости npm workspaces (`apps/api`, `apps/web`).
 
 ## Локальные переменные окружения
 
-Схема для локальной разработки:
+1. Скопируйте `.env.example` в `.env`, если нужно переопределить local-dev placeholders PostgreSQL для Compose.
+2. Docker Compose читает `.env` из корня проекта. Если `.env` нет, используются placeholders из `docker-compose.yml`.
+3. Команды `npm run build`, `npm test`, `npm run dev:api` и `npm run dev:web` файл `.env` не читают. Перед запуском API задайте `DATABASE_URL` в окружении процесса.
+4. API слушает `PORT`, если переменная уже задана; иначе используется `3000`.
 
-1. Скопируйте `.env.example` в `.env`, если нужно переопределить локальные placeholder-значения PostgreSQL.
-2. Docker Compose читает `.env` из корня проекта и подставляет `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB` и `POSTGRES_PORT`. Если `.env` нет, Compose использует те же local-dev placeholders из `docker-compose.yml`.
-3. Команды `npm run build`, `npm test`, `npm run dev:api` и `npm run dev:web` файл `.env` не читают.
-4. API слушает `PORT` только если переменная уже задана в окружении процесса; иначе используется `3000`.
-5. `DATABASE_URL` в `.env.example` сейчас не используется.
+Значения `rentbuild` / `rentbuild` — статические local-dev placeholders.
 
-Значения `rentbuild` / `rentbuild` — статические local-dev placeholders, не production-секреты. Не подставляйте реальные секреты.
+Пример `DATABASE_URL` для локальной БД:
 
-API в этом каркасе к PostgreSQL ещё не подключается: БД подготовлена как целевое окружение.
-
-## Сборка и тесты
-
-```bash
-npm run build
-npm test
+```text
+postgresql://rentbuild:rentbuild@127.0.0.1:5432/rentbuild
 ```
 
-## Запуск
-
-```bash
-npm run dev:api
-npm run dev:web
-```
-
-- API: http://127.0.0.1:3000/health
-- Web: адрес, который покажет Vite (обычно http://127.0.0.1:5173)
-
-## PostgreSQL
+## PostgreSQL для разработки
 
 Локальная БД публикуется только на loopback `127.0.0.1:5432`.
 
@@ -61,16 +58,89 @@ docker compose up -d postgres
 docker compose exec postgres pg_isready -U rentbuild -d rentbuild
 ```
 
-Остановка:
+Сброс локальной тестовой БД разработки:
 
 ```bash
 docker compose down
+docker compose up -d postgres
+```
+
+После следующего старта API схема и синтетические данные создаются заново.
+
+Остановка без удаления volume Compose по умолчанию сохраняет данные контейнера, пока контейнер не пересоздан. Для полного сброса удалите контейнер и создайте его снова командами выше.
+
+## Запуск
+
+Задайте `DATABASE_URL`, затем:
+
+```bash
+npm run build
+npm run dev:api
+npm run dev:web
+```
+
+- API: http://127.0.0.1:3000/health
+- Web: адрес Vite (обычно http://127.0.0.1:5173)
+
+В Android-браузере откройте адрес Vite в той же сети. Vite проксирует `/api` на API. Если web запускается в Docker, задайте `API_PROXY_TARGET`, например `http://host.docker.internal:3000`.
+
+Поток оператора:
+
+1. Открыть подготовленную поставку `INB-TEST-001`.
+2. Ввести фактическое количество `10` и подтвердить приёмку.
+3. Переместить товар из `LOC-RECEIVING` в `LOC-STORAGE-A`.
+4. Проверить остаток по локациям и журнал подтверждённых операций.
+
+Если фактическое количество не совпадает с ожидаемым, подтверждение отклоняется, учёт не меняется. Нулевое и отрицательное количество тоже отклоняются. Повтор той же команды не увеличивает остаток повторно.
+
+Состояние хранится в PostgreSQL и сохраняется после перезапуска API.
+
+## Сборка и тесты
+
+Интеграционные тесты API работают только с отдельной disposable БД на порту `55432`. Не запускайте их на существующей локальной БД `5432` и не используйте production-базу.
+
+```bash
+docker compose -f docker-compose.test.yml up -d
+```
+
+Дождитесь healthy-статуса контейнера `rentbuild-postgres-test`, затем:
+
+```bash
+npm ci
+npm run build
+```
+
+Задайте тестовый `DATABASE_URL`:
+
+```text
+postgresql://rentbuild:rentbuild@127.0.0.1:55432/rentbuild_test
+```
+
+После этого:
+
+```bash
+npm test
+```
+
+Сброс disposable БД:
+
+```bash
+docker compose -f docker-compose.test.yml down
+docker compose -f docker-compose.test.yml up -d
+```
+
+Остановка disposable контейнера:
+
+```bash
+docker compose -f docker-compose.test.yml down
 ```
 
 ## Docker-вариант команд
 
+Если npm на хосте недоступен, команды можно выполнить в `node:24-alpine`. Для `npm test` контейнеру нужен доступ к disposable PostgreSQL, например через `host.docker.internal:55432`.
+
 ```bash
-docker run --rm -v "%CD%:/work" -w /work node:24-alpine npm install
+docker run --rm -v "%CD%:/work" -w /work node:24-alpine npm ci
 docker run --rm -v "%CD%:/work" -w /work node:24-alpine npm run build
-docker run --rm -v "%CD%:/work" -w /work node:24-alpine npm test
+docker run --rm -v "%CD%:/work" -w /work -e DATABASE_URL=postgresql://rentbuild:rentbuild@host.docker.internal:55432/rentbuild_test node:24-alpine npm test
 ```

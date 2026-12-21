@@ -5,6 +5,7 @@ services:
     # Local-dev placeholders only. These are not production secrets.
     # Docker Compose interpolates POSTGRES_* from the project .env when it exists,
     # otherwise the defaults below are used.
+    # Integration tests must not use this database; they use docker-compose.test.yml.
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-rentbuild}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-rentbuild}
