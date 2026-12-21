@@ -6,3 +6,7 @@ coverage/
 .DS_Store
 apps/web/dist/
 apps/api/dist/
+
+review-diff
+*.patch
+
