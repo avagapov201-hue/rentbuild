@@ -34,11 +34,11 @@ describe('inbound receive and putaway', () => {
 
   async function stockByLocation(): Promise<Record<string, number>> {
     const response = await request(app.getHttpServer()).get('/stock').expect(200);
+    const inboundLocations = new Set(['LOC-HOLD', 'LOC-RECEIVING', 'LOC-STORAGE-A']);
     return Object.fromEntries(
-      response.body.items.map((item: { locationCode: string; qty: number }) => [
-        item.locationCode,
-        item.qty,
-      ]),
+      response.body.items
+        .filter((item: { locationCode: string }) => inboundLocations.has(item.locationCode))
+        .map((item: { locationCode: string; qty: number }) => [item.locationCode, item.qty]),
     );
   }
 
@@ -290,11 +290,11 @@ describe('fbs order reservation', () => {
 
   async function stockByLocation(): Promise<Record<string, number>> {
     const response = await request(app.getHttpServer()).get('/stock').expect(200);
+    const inboundLocations = new Set(['LOC-HOLD', 'LOC-RECEIVING', 'LOC-STORAGE-A']);
     return Object.fromEntries(
-      response.body.items.map((item: { locationCode: string; qty: number }) => [
-        item.locationCode,
-        item.qty,
-      ]),
+      response.body.items
+        .filter((item: { locationCode: string }) => inboundLocations.has(item.locationCode))
+        .map((item: { locationCode: string; qty: number }) => [item.locationCode, item.qty]),
     );
   }
 

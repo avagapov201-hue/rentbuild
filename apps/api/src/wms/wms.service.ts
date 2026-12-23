@@ -210,6 +210,7 @@ export class WmsService {
       if (replay) {
         return replay;
       }
+      await this.assertCommandNotUsedByReplenishment(client, commandId);
 
       const shipment = await this.lockShipment(client, shipmentId);
       if (!shipment) {
@@ -281,6 +282,7 @@ export class WmsService {
       if (replay) {
         return replay;
       }
+      await this.assertCommandNotUsedByReplenishment(client, commandId);
 
       const shipment = await this.lockShipment(client, shipmentId);
       if (!shipment) {
@@ -316,6 +318,20 @@ export class WmsService {
 
       await this.addStock(client, shipment.sku_id, shipment.receiving_location_id, -qty);
       await this.addStock(client, shipment.sku_id, shipment.target_location_id, qty);
+      await client.query(
+        `INSERT INTO stock_lots (id, sku_id, location_id, lot_code, expires_on, quality, qty)
+         VALUES ($1, $2, $3, $4, $5, 'good', $6)
+         ON CONFLICT (sku_id, location_id, lot_code, quality)
+         DO UPDATE SET qty = stock_lots.qty + EXCLUDED.qty`,
+        [
+          randomUUID(),
+          shipment.sku_id,
+          shipment.target_location_id,
+          'LOT-INB-TEST',
+          '2027-12-31',
+          qty,
+        ],
+      );
       await client.query(
         `UPDATE inbound_shipments SET status = 'putaway_complete' WHERE id = $1`,
         [shipment.id],
@@ -373,6 +389,7 @@ export class WmsService {
       if (inboundReuse) {
         throw commandConflict();
       }
+      await this.assertCommandNotUsedByReplenishment(client, commandId);
 
       const order = await this.lockOrder(client, orderId);
       if (!order) {
@@ -454,6 +471,18 @@ export class WmsService {
   private async lockShipment(client: PoolClient, shipmentId: string): Promise<ShipmentRow | null> {
     await client.query(`SELECT id FROM inbound_shipments WHERE id = $1 FOR UPDATE`, [shipmentId]);
     return this.loadShipment(client, shipmentId);
+  }
+
+  private async assertCommandNotUsedByReplenishment(
+    client: PoolClient,
+    commandId: string,
+  ): Promise<void> {
+    const used = await client.query(`SELECT 1 FROM replenishment_commands WHERE command_id = $1`, [
+      commandId,
+    ]);
+    if (used.rowCount) {
+      throw commandConflict();
+    }
   }
 
   private async findOperation(client: PoolClient, commandId: string): Promise<OperationRow | null> {

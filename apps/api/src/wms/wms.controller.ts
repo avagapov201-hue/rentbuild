@@ -1,9 +1,13 @@
 import { Body, Controller, Get, Param, Post } from '@nestjs/common';
+import { ReplenishmentService } from './replenishment.service';
 import { WmsService } from './wms.service';
 
 @Controller()
 export class WmsController {
-  constructor(private readonly wms: WmsService) {}
+  constructor(
+    private readonly wms: WmsService,
+    private readonly replenishment: ReplenishmentService,
+  ) {}
 
   @Get('inbound-shipments/current')
   getCurrentShipment() {
@@ -47,5 +51,41 @@ export class WmsController {
     @Body() body: { commandId?: unknown; qty?: unknown },
   ) {
     return this.wms.reserve(id, body ?? {});
+  }
+
+  @Get('replenishments/current')
+  getCurrentReplenishment() {
+    return this.replenishment.getCurrent();
+  }
+
+  @Post('replenishments')
+  createReplenishment(
+    @Body() body: { commandId?: unknown; skuId?: unknown; orderId?: unknown },
+  ) {
+    return this.replenishment.create(body ?? {});
+  }
+
+  @Post('replenishments/:id/confirm')
+  confirmReplenishment(
+    @Param('id') id: string,
+    @Body() body: { commandId?: unknown },
+  ) {
+    return this.replenishment.confirm(id, body ?? {});
+  }
+
+  @Post('replenishments/:id/cancel')
+  cancelReplenishment(
+    @Param('id') id: string,
+    @Body() body: { commandId?: unknown },
+  ) {
+    return this.replenishment.cancel(id, body ?? {});
+  }
+
+  @Post('replenishments/:id/reverse')
+  reverseReplenishment(
+    @Param('id') id: string,
+    @Body() body: { commandId?: unknown },
+  ) {
+    return this.replenishment.reverse(id, body ?? {});
   }
 }

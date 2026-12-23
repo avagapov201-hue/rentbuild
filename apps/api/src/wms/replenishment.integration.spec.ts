@@ -1,0 +1,455 @@
+import { INestApplication } from '@nestjs/common';
+import { Test } from '@nestjs/testing';
+import { randomUUID } from 'crypto';
+import request from 'supertest';
+import { AppModule } from '../app.module';
+import { DatabaseService } from '../db/database.service';
+import { assertDisposableTestDatabaseUrl } from '../db/disposable-database-url';
+import { SYNTHETIC } from '../db/ids';
+
+describe('pick cell replenishment', () => {
+  let app: INestApplication;
+  let db: DatabaseService;
+
+  beforeAll(async () => {
+    assertDisposableTestDatabaseUrl(process.env.DATABASE_URL);
+
+    const moduleRef = await Test.createTestingModule({
+      imports: [AppModule],
+    }).compile();
+
+    app = moduleRef.createNestApplication();
+    await app.init();
+    db = app.get(DatabaseService);
+  });
+
+  beforeEach(async () => {
+    await db.resetSyntheticState();
+  });
+
+  afterAll(async () => {
+    if (app) {
+      await app.close();
+    }
+  });
+
+  async function setBalance(locationId: string, qty: number): Promise<void> {
+    await db.query(
+      `INSERT INTO stock_balances (sku_id, location_id, qty)
+       VALUES ($1, $2, $3)
+       ON CONFLICT (sku_id, location_id) DO UPDATE SET qty = EXCLUDED.qty`,
+      [SYNTHETIC.skuId, locationId, qty],
+    );
+  }
+
+  async function setLot(
+    locationId: string,
+    lotCode: string,
+    qty: number,
+    quality: 'good' | 'hold' | 'quarantine' = 'good',
+    expiresOn = '2027-01-01',
+  ): Promise<void> {
+    await db.query(
+      `INSERT INTO stock_lots (id, sku_id, location_id, lot_code, expires_on, quality, qty)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)
+       ON CONFLICT (sku_id, location_id, lot_code, quality)
+       DO UPDATE SET qty = EXCLUDED.qty, expires_on = EXCLUDED.expires_on`,
+      [randomUUID(), SYNTHETIC.skuId, locationId, lotCode, expiresOn, quality, qty],
+    );
+  }
+
+  async function setRule(
+    mode: 'below_min' | 'order_deficit' | 'manual',
+    sourceStrategy: 'lot_expiry' | 'proximity' | 'fixed_priority' = 'fixed_priority',
+  ): Promise<void> {
+    await db.query(
+      `UPDATE sku_replenishment_rules
+       SET mode = $2, min_qty = $3, target_qty = $4, source_strategy = $5
+       WHERE sku_id = $1`,
+      [
+        SYNTHETIC.skuId,
+        mode,
+        mode === 'below_min' ? SYNTHETIC.replenishmentMinQty : null,
+        SYNTHETIC.replenishmentTargetQty,
+        sourceStrategy,
+      ],
+    );
+  }
+
+  async function qtyAt(locationId: string): Promise<number> {
+    const result = await db.query<{ qty: number }>(
+      `SELECT qty FROM stock_balances WHERE sku_id = $1 AND location_id = $2`,
+      [SYNTHETIC.skuId, locationId],
+    );
+    return result.rows[0] ? Number(result.rows[0].qty) : 0;
+  }
+
+  async function movementCount(): Promise<number> {
+    const result = await db.query<{ count: string }>(
+      `SELECT COUNT(*)::text AS count FROM operations WHERE type IN ('replenish', 'replenish_reverse')`,
+    );
+    return Number(result.rows[0]?.count ?? 0);
+  }
+
+  async function taskCount(): Promise<number> {
+    const result = await db.query<{ count: string }>(
+      `SELECT COUNT(*)::text AS count FROM replenishment_tasks`,
+    );
+    return Number(result.rows[0]?.count ?? 0);
+  }
+
+  async function seedBelowMinSuccess(): Promise<void> {
+    await setRule('below_min');
+    await setBalance(SYNTHETIC.pickLocationAId, 2);
+    await setBalance(SYNTHETIC.storageLocationId, 7);
+    await db.query(
+      `INSERT INTO replenishment_tasks (
+         id, command_id, sku_id, mode, order_id, qty, source_location_id, target_location_id,
+         status, exception_code, exception_message, result
+       ) VALUES ($1, $2, $3, 'below_min', NULL, 1, $4, $5, 'open', NULL, NULL, '{}'::jsonb)`,
+      [
+        randomUUID(),
+        'seed-open-assignment',
+        SYNTHETIC.skuId,
+        SYNTHETIC.storageLocationId,
+        SYNTHETIC.pickLocationAId,
+      ],
+    );
+  }
+
+  it('creates a below-min task from free pick remainder plus open assignments', async () => {
+    await seedBelowMinSuccess();
+
+    const created = await request(app.getHttpServer())
+      .post('/replenishments')
+      .send({ commandId: 'cmd-below-min-create' })
+      .expect(201);
+
+    expect(created.body.qty).toBe(7);
+    expect(created.body.mode).toBe('below_min');
+    expect(created.body.sourceLocationCode).toBe(SYNTHETIC.storageLocationCode);
+    expect(created.body.targetLocationCode).toBe(SYNTHETIC.pickLocationACode);
+    expect(created.body.status).toBe('open');
+  });
+
+  it('does not create a below-min task when free remainder plus open assignments reach the threshold', async () => {
+    await setRule('below_min');
+    await setBalance(SYNTHETIC.pickLocationAId, 2);
+    await setBalance(SYNTHETIC.storageLocationId, 10);
+    await db.query(
+      `INSERT INTO replenishment_tasks (
+         id, command_id, sku_id, mode, order_id, qty, source_location_id, target_location_id,
+         status, exception_code, exception_message, result
+       ) VALUES ($1, $2, $3, 'below_min', NULL, 3, $4, $5, 'exception', 'insufficient_source', 'seed', '{}'::jsonb)`,
+      [
+        randomUUID(),
+        'seed-open-threshold',
+        SYNTHETIC.skuId,
+        SYNTHETIC.storageLocationId,
+        SYNTHETIC.pickLocationAId,
+      ],
+    );
+
+    const response = await request(app.getHttpServer())
+      .post('/replenishments')
+      .send({ commandId: 'cmd-below-min-skip' })
+      .expect(409);
+    expect(response.body.error).toBe('replenishment_not_needed');
+    expect(await taskCount()).toBe(1);
+  });
+
+  it('creates an order-deficit task without subtracting other orders assignments', async () => {
+    await setRule('order_deficit');
+    await setBalance(SYNTHETIC.pickLocationAId, 5);
+    await setBalance(SYNTHETIC.storageLocationId, 10);
+    await db.query(
+      `INSERT INTO pick_reservations (id, order_id, sku_id, location_id, qty, status)
+       VALUES ($1, $2, $3, $4, 3, 'active')`,
+      [randomUUID(), SYNTHETIC.secondOrderId, SYNTHETIC.skuId, SYNTHETIC.pickLocationAId],
+    );
+    await db.query(
+      `INSERT INTO replenishment_tasks (
+         id, command_id, sku_id, mode, order_id, qty, source_location_id, target_location_id,
+         status, exception_code, exception_message, result
+       ) VALUES
+         ($1, 'seed-own-order', $2, 'order_deficit', $3, 1, $4, $5, 'open', NULL, NULL, '{}'::jsonb),
+         ($6, 'seed-other-order', $2, 'order_deficit', $7, 4, $4, $5, 'open', NULL, NULL, '{}'::jsonb)`,
+      [
+        randomUUID(),
+        SYNTHETIC.skuId,
+        SYNTHETIC.fbsOrderId,
+        SYNTHETIC.storageLocationId,
+        SYNTHETIC.pickLocationAId,
+        randomUUID(),
+        SYNTHETIC.secondOrderId,
+      ],
+    );
+
+    const created = await request(app.getHttpServer())
+      .post('/replenishments')
+      .send({ commandId: 'cmd-order-deficit', orderId: SYNTHETIC.fbsOrderId })
+      .expect(201);
+
+    expect(created.body.qty).toBe(1);
+    expect(created.body.mode).toBe('order_deficit');
+  });
+
+  it('creates a manual task up to the SKU target after free remainder and open assignments', async () => {
+    await setRule('manual');
+    await setBalance(SYNTHETIC.pickLocationAId, 2);
+    await setBalance(SYNTHETIC.storageLocationId, 10);
+    await db.query(
+      `INSERT INTO replenishment_tasks (
+         id, command_id, sku_id, mode, order_id, qty, source_location_id, target_location_id,
+         status, exception_code, exception_message, result
+       ) VALUES ($1, $2, $3, 'manual', NULL, 3, $4, $5, 'open', NULL, NULL, '{}'::jsonb)`,
+      [
+        randomUUID(),
+        'seed-manual-open',
+        SYNTHETIC.skuId,
+        SYNTHETIC.storageLocationId,
+        SYNTHETIC.pickLocationAId,
+      ],
+    );
+
+    const created = await request(app.getHttpServer())
+      .post('/replenishments')
+      .send({ commandId: 'cmd-manual-create' })
+      .expect(201);
+    expect(created.body.qty).toBe(5);
+    expect(created.body.mode).toBe('manual');
+  });
+
+  it('does not create two open assignments when create is repeated in parallel', async () => {
+    await setRule('below_min');
+    await setBalance(SYNTHETIC.pickLocationAId, 2);
+    await setBalance(SYNTHETIC.storageLocationId, 20);
+
+    const [first, second] = await Promise.all([
+      request(app.getHttpServer()).post('/replenishments').send({ commandId: 'cmd-parallel-a' }),
+      request(app.getHttpServer()).post('/replenishments').send({ commandId: 'cmd-parallel-b' }),
+    ]);
+
+    const statuses = [first.status, second.status].sort();
+    expect(statuses).toEqual([201, 409]);
+    const created = first.status === 201 ? first : second;
+    expect(created.body.qty).toBe(8);
+    expect(await taskCount()).toBe(1);
+  });
+
+  it('replays the same create command without a second task', async () => {
+    await setRule('manual');
+    await setBalance(SYNTHETIC.pickLocationAId, 2);
+    await setBalance(SYNTHETIC.storageLocationId, 20);
+
+    const payload = { commandId: 'cmd-create-replay' };
+    const first = await request(app.getHttpServer()).post('/replenishments').send(payload).expect(201);
+    const replay = await request(app.getHttpServer()).post('/replenishments').send(payload).expect(201);
+
+    expect(first.body.replayed).toBe(false);
+    expect(replay.body.replayed).toBe(true);
+    expect(replay.body.taskId).toBe(first.body.taskId);
+    expect(await taskCount()).toBe(1);
+  });
+
+  it('selects the first compatible pick cell by SKU priority', async () => {
+    await setRule('manual');
+    await setBalance(SYNTHETIC.pickLocationAId, 0);
+    await setBalance(SYNTHETIC.pickLocationBId, 0);
+    await setBalance(SYNTHETIC.storageLocationId, 20);
+
+    const created = await request(app.getHttpServer())
+      .post('/replenishments')
+      .send({ commandId: 'cmd-pick-priority' })
+      .expect(201);
+    expect(created.body.targetLocationCode).toBe(SYNTHETIC.pickLocationACode);
+
+    await db.query(`UPDATE locations SET active = false WHERE id = $1`, [SYNTHETIC.pickLocationAId]);
+    await request(app.getHttpServer())
+      .post(`/replenishments/${created.body.taskId}/cancel`)
+      .send({ commandId: 'cmd-pick-priority-cancel' })
+      .expect(201);
+
+    const second = await request(app.getHttpServer())
+      .post('/replenishments')
+      .send({ commandId: 'cmd-pick-priority-b' })
+      .expect(201);
+    expect(second.body.targetLocationCode).toBe(SYNTHETIC.pickLocationBCode);
+  });
+
+  it('excludes HOLD and quarantine quantity from the selected source', async () => {
+    await setRule('manual');
+    await setBalance(SYNTHETIC.pickLocationAId, 0);
+    await setBalance(SYNTHETIC.storageLocationId, 10);
+    await setLot(SYNTHETIC.storageLocationId, 'LOT-HOLD', 10, 'hold');
+    await setBalance(SYNTHETIC.holdLocationId, 10);
+    await setBalance(SYNTHETIC.quarantineLocationId, 10);
+    await setLot(SYNTHETIC.quarantineLocationId, 'LOT-Q', 10, 'quarantine');
+
+    const created = await request(app.getHttpServer())
+      .post('/replenishments')
+      .send({ commandId: 'cmd-hold-create' })
+      .expect(201);
+    expect(created.body.status).toBe('exception');
+    expect(created.body.exceptionCode).toBe('no_valid_source');
+
+    const confirmed = await request(app.getHttpServer())
+      .post(`/replenishments/${created.body.taskId}/confirm`)
+      .send({ commandId: 'cmd-hold-confirm' })
+      .expect(201);
+    expect(confirmed.body.status).toBe('exception');
+    expect(confirmed.body.moved).toBe(false);
+    expect(await qtyAt(SYNTHETIC.storageLocationId)).toBe(10);
+    expect(await qtyAt(SYNTHETIC.holdLocationId)).toBe(10);
+    expect(await qtyAt(SYNTHETIC.quarantineLocationId)).toBe(10);
+    expect(await movementCount()).toBe(0);
+  });
+
+  it('leaves an exception and does not move stock when the selected source is short', async () => {
+    await setRule('below_min');
+    await setBalance(SYNTHETIC.pickLocationAId, 2);
+    await setBalance(SYNTHETIC.storageLocationId, 6);
+    await setBalance(SYNTHETIC.storageLocationBId, 20);
+    await setBalance(SYNTHETIC.holdLocationId, 4);
+
+    const created = await request(app.getHttpServer())
+      .post('/replenishments')
+      .send({ commandId: 'cmd-short-create' })
+      .expect(201);
+    expect(created.body.qty).toBe(8);
+    expect(created.body.sourceLocationCode).toBe(SYNTHETIC.storageLocationCode);
+
+    const confirmed = await request(app.getHttpServer())
+      .post(`/replenishments/${created.body.taskId}/confirm`)
+      .send({ commandId: 'cmd-short-confirm' })
+      .expect(201);
+
+    expect(confirmed.body.status).toBe('exception');
+    expect(confirmed.body.exceptionCode).toBe('insufficient_source');
+    expect(confirmed.body.moved).toBe(false);
+    expect(await qtyAt(SYNTHETIC.storageLocationId)).toBe(6);
+    expect(await qtyAt(SYNTHETIC.storageLocationBId)).toBe(20);
+    expect(await qtyAt(SYNTHETIC.pickLocationAId)).toBe(2);
+    expect(await movementCount()).toBe(0);
+
+    const current = await request(app.getHttpServer()).get('/replenishments/current').expect(200);
+    const task = current.body.tasks.find((item: { id: string }) => item.id === created.body.taskId);
+    expect(task.open).toBe(true);
+    expect(task.status).toBe('exception');
+  });
+
+  it('leaves an exception when no allowed pick target exists', async () => {
+    await setRule('manual');
+    await setBalance(SYNTHETIC.storageLocationId, 20);
+    await db.query(`UPDATE locations SET capacity = 3 WHERE kind = 'pick'`);
+
+    const created = await request(app.getHttpServer())
+      .post('/replenishments')
+      .send({ commandId: 'cmd-no-target' })
+      .expect(201);
+
+    expect(created.body.status).toBe('exception');
+    expect(created.body.exceptionCode).toBe('no_valid_target');
+    expect(created.body.exceptionMessage).toMatch(/вместимостью|цели|отбора/i);
+
+    const confirmed = await request(app.getHttpServer())
+      .post(`/replenishments/${created.body.taskId}/confirm`)
+      .send({ commandId: 'cmd-no-target-confirm' })
+      .expect(201);
+    expect(confirmed.body.moved).toBe(false);
+    expect(await movementCount()).toBe(0);
+    expect(await qtyAt(SYNTHETIC.storageLocationId)).toBe(20);
+  });
+
+  it('cancels an unposted task, releases the assignment and creates no movement', async () => {
+    await setRule('manual');
+    await setBalance(SYNTHETIC.pickLocationAId, 2);
+    await setBalance(SYNTHETIC.storageLocationId, 20);
+
+    const created = await request(app.getHttpServer())
+      .post('/replenishments')
+      .send({ commandId: 'cmd-cancel-create' })
+      .expect(201);
+    expect(created.body.qty).toBe(8);
+
+    const cancelled = await request(app.getHttpServer())
+      .post(`/replenishments/${created.body.taskId}/cancel`)
+      .send({ commandId: 'cmd-cancel' })
+      .expect(201);
+    expect(cancelled.body.status).toBe('cancelled');
+    expect(cancelled.body.moved).toBe(false);
+    expect(await movementCount()).toBe(0);
+    expect(await qtyAt(SYNTHETIC.storageLocationId)).toBe(20);
+    expect(await qtyAt(SYNTHETIC.pickLocationAId)).toBe(2);
+
+    const again = await request(app.getHttpServer())
+      .post('/replenishments')
+      .send({ commandId: 'cmd-cancel-recreate' })
+      .expect(201);
+    expect(again.body.qty).toBe(8);
+  });
+
+  it('refuses to cancel a posted movement and corrects it with a reverse movement', async () => {
+    await seedBelowMinSuccess();
+    const created = await request(app.getHttpServer())
+      .post('/replenishments')
+      .send({ commandId: 'cmd-reverse-create' })
+      .expect(201);
+
+    const confirmed = await request(app.getHttpServer())
+      .post(`/replenishments/${created.body.taskId}/confirm`)
+      .send({ commandId: 'cmd-reverse-confirm' })
+      .expect(201);
+    expect(confirmed.body.status).toBe('completed');
+    expect(await qtyAt(SYNTHETIC.storageLocationId)).toBe(0);
+    expect(await qtyAt(SYNTHETIC.pickLocationAId)).toBe(9);
+
+    const cancel = await request(app.getHttpServer())
+      .post(`/replenishments/${created.body.taskId}/cancel`)
+      .send({ commandId: 'cmd-reverse-cancel' })
+      .expect(409);
+    expect(cancel.body.error).toBe('replenishment_historical_locked');
+    expect(await movementCount()).toBe(1);
+
+    const reversed = await request(app.getHttpServer())
+      .post(`/replenishments/${created.body.taskId}/reverse`)
+      .send({ commandId: 'cmd-reverse' })
+      .expect(201);
+    expect(reversed.body.type).toBe('replenish_reverse');
+    expect(reversed.body.reversesOperationId).toBe(confirmed.body.operationId);
+    expect(await qtyAt(SYNTHETIC.storageLocationId)).toBe(7);
+    expect(await qtyAt(SYNTHETIC.pickLocationAId)).toBe(2);
+    expect(await movementCount()).toBe(2);
+
+    const journal = await request(app.getHttpServer()).get('/operations').expect(200);
+    expect(journal.body.items.map((item: { type: string }) => item.type)).toEqual([
+      'replenish',
+      'replenish_reverse',
+    ]);
+  });
+
+  it('returns the original confirm result after a lost response and does not move stock twice', async () => {
+    await seedBelowMinSuccess();
+    const created = await request(app.getHttpServer())
+      .post('/replenishments')
+      .send({ commandId: 'cmd-lost-create' })
+      .expect(201);
+
+    const payload = { commandId: 'cmd-lost-confirm' };
+    const first = await request(app.getHttpServer())
+      .post(`/replenishments/${created.body.taskId}/confirm`)
+      .send(payload)
+      .expect(201);
+    const replay = await request(app.getHttpServer())
+      .post(`/replenishments/${created.body.taskId}/confirm`)
+      .send(payload)
+      .expect(201);
+
+    expect(first.body.replayed).toBe(false);
+    expect(replay.body.replayed).toBe(true);
+    expect(replay.body.operationId).toBe(first.body.operationId);
+    expect(await movementCount()).toBe(1);
+    expect(await qtyAt(SYNTHETIC.storageLocationId)).toBe(0);
+    expect(await qtyAt(SYNTHETIC.pickLocationAId)).toBe(9);
+  });
+});

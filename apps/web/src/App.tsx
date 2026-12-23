@@ -60,6 +60,25 @@ type OperationsResponse = {
   }>;
 };
 
+type ReplenishmentResponse = {
+  sku: { code: string; name: string };
+  rule: {
+    mode: 'below_min' | 'order_deficit' | 'manual';
+    minQty: number | null;
+    targetQty: number;
+    sourceStrategy: string;
+  } | null;
+  tasks: Array<{
+    id: string;
+    qty: number;
+    status: string;
+    open: boolean;
+    sourceLocationCode: string | null;
+    targetLocationCode: string | null;
+    exceptionMessage: string | null;
+  }>;
+};
+
 const apiBase = '/api';
 
 async function readJson<T>(response: Response): Promise<T> {
@@ -75,6 +94,7 @@ export default function App() {
   const [orderData, setOrderData] = useState<OrderResponse | null>(null);
   const [stock, setStock] = useState<StockResponse['items']>([]);
   const [operations, setOperations] = useState<OperationsResponse['items']>([]);
+  const [replenishment, setReplenishment] = useState<ReplenishmentResponse | null>(null);
   const [actualQty, setActualQty] = useState('');
   const [reserveResult, setReserveResult] = useState('');
   const [message, setMessage] = useState('');
@@ -82,16 +102,18 @@ export default function App() {
   const [busy, setBusy] = useState(false);
 
   async function refresh() {
-    const [shipment, order, stockBody, operationsBody] = await Promise.all([
+    const [shipment, order, stockBody, operationsBody, replenishmentBody] = await Promise.all([
       readJson<ShipmentResponse>(await fetch(`${apiBase}/inbound-shipments/current`)),
       readJson<OrderResponse>(await fetch(`${apiBase}/fbs-orders/current`)),
       readJson<StockResponse>(await fetch(`${apiBase}/stock`)),
       readJson<OperationsResponse>(await fetch(`${apiBase}/operations`)),
+      readJson<ReplenishmentResponse>(await fetch(`${apiBase}/replenishments/current`)),
     ]);
     setData(shipment);
     setOrderData(order);
     setStock(stockBody.items);
     setOperations(operationsBody.items);
+    setReplenishment(replenishmentBody);
   }
 
   useEffect(() => {
@@ -193,10 +215,92 @@ export default function App() {
     }
   }
 
+  async function onCreateReplenishment() {
+    setBusy(true);
+    setError('');
+    setMessage('');
+    try {
+      const result = await readJson<{
+        qty: number;
+        status: string;
+        exceptionMessage: string | null;
+      }>(
+        await fetch(`${apiBase}/replenishments`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ commandId: createCommandId() }),
+        }),
+      );
+      setMessage(
+        result.status === 'exception'
+          ? result.exceptionMessage ?? 'Задание пополнения оставлено исключением'
+          : `Создано задание пополнения на ${result.qty} шт.`,
+      );
+      await refresh();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Пополнение отклонено');
+      await refresh().catch(() => undefined);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function onConfirmReplenishment(taskId: string) {
+    setBusy(true);
+    setError('');
+    setMessage('');
+    try {
+      const result = await readJson<{
+        status: string;
+        moved: boolean;
+        exceptionMessage?: string | null;
+      }>(
+        await fetch(`${apiBase}/replenishments/${taskId}/confirm`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ commandId: createCommandId() }),
+        }),
+      );
+      setMessage(
+        result.moved
+          ? 'Пополнение проведено'
+          : result.exceptionMessage ?? 'Движение не проведено, задание оставлено исключением',
+      );
+      await refresh();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Подтверждение пополнения отклонено');
+      await refresh().catch(() => undefined);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function onCancelReplenishment(taskId: string) {
+    setBusy(true);
+    setError('');
+    setMessage('');
+    try {
+      await readJson(
+        await fetch(`${apiBase}/replenishments/${taskId}/cancel`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ commandId: createCommandId() }),
+        }),
+      );
+      setMessage('Задание пополнения отменено до проведения');
+      await refresh();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Отмена пополнения отклонена');
+      await refresh().catch(() => undefined);
+    } finally {
+      setBusy(false);
+    }
+  }
+
   return (
     <main>
       <h1>RentBuild</h1>
-      <p>Тестовая приёмка, размещение и резерв</p>
+      <p>Тестовая приёмка, размещение, резерв и пополнение отбора</p>
 
       {data ? (
         <section>
@@ -267,6 +371,57 @@ export default function App() {
           </>
         ) : (
           <p>Загрузка заказа…</p>
+        )}
+      </section>
+
+      <section>
+        <h2>Пополнение ячейки отбора</h2>
+        {replenishment ? (
+          <>
+            <p>
+              SKU {replenishment.sku.code}. Режим:{' '}
+              {replenishment.rule ? replenishment.rule.mode : 'правило не задано'}. Цель:{' '}
+              {replenishment.rule ? replenishment.rule.targetQty : '—'} шт.
+            </p>
+            <button type="button" onClick={onCreateReplenishment} disabled={busy}>
+              Создать задание пополнения
+            </button>
+            {replenishment.tasks.length === 0 ? (
+              <p>Заданий пополнения пока нет.</p>
+            ) : (
+              <ul>
+                {replenishment.tasks.map((task) => (
+                  <li key={task.id}>
+                    {task.qty} шт., {task.status}
+                    {task.sourceLocationCode ? `, из ${task.sourceLocationCode}` : ''}
+                    {task.targetLocationCode ? `, в ${task.targetLocationCode}` : ''}
+                    {task.exceptionMessage ? `. ${task.exceptionMessage}` : ''}
+                    {task.open ? (
+                      <>
+                        {' '}
+                        <button
+                          type="button"
+                          onClick={() => onConfirmReplenishment(task.id)}
+                          disabled={busy}
+                        >
+                          Подтвердить
+                        </button>{' '}
+                        <button
+                          type="button"
+                          onClick={() => onCancelReplenishment(task.id)}
+                          disabled={busy}
+                        >
+                          Отменить
+                        </button>
+                      </>
+                    ) : null}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </>
+        ) : (
+          <p>Загрузка пополнения…</p>
         )}
       </section>
 

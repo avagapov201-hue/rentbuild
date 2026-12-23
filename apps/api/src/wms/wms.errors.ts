@@ -65,3 +65,23 @@ export function orderAlreadyReserved(): WmsError {
     'Заказ уже зарезервирован. Повтор новой командой отклонён.',
   );
 }
+
+export function replenishmentNotNeeded(message: string): WmsError {
+  return new WmsError(HttpStatus.CONFLICT, 'replenishment_not_needed', message);
+}
+
+export function replenishmentRuleInvalid(message: string): WmsError {
+  return new WmsError(HttpStatus.CONFLICT, 'replenishment_rule_invalid', message);
+}
+
+export function replenishmentTaskConflict(message: string): WmsError {
+  return new WmsError(HttpStatus.CONFLICT, 'replenishment_task_conflict', message);
+}
+
+export function replenishmentHistoricalLocked(): WmsError {
+  return new WmsError(
+    HttpStatus.CONFLICT,
+    'replenishment_historical_locked',
+    'Проведённое движение нельзя удалить или отменить. Исправление выполняется отдельным обратным движением.',
+  );
+}
