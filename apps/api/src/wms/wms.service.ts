@@ -3,7 +3,7 @@ import { randomUUID } from 'crypto';
 import { PoolClient } from 'pg';
 import { DatabaseService } from '../db/database.service';
 import { SYNTHETIC } from '../db/ids';
-import { availableToReserve } from './availability';
+import { allocatePickReservation, availableToReserve, isReservableLocationKind } from './availability';
 import { parseCommandId, parsePositiveInt } from './quantity';
 import {
   commandConflict,
@@ -84,6 +84,14 @@ type SkuAvailability = {
   availableQty: number;
   receivingQty: number;
   holdQty: number;
+  storageQty: number;
+  pickCells: Array<{
+    locationId: string;
+    locationCode: string;
+    qty: number;
+    reservedQty: number;
+    availableQty: number;
+  }>;
 };
 
 @Injectable()
@@ -108,25 +116,27 @@ export class WmsService {
       sku_id: string;
       sku_code: string;
       sku_name: string;
+      location_id: string;
       location_code: string;
       location_name: string;
       location_kind: string;
       qty: number;
     }>(
       `SELECT s.id AS sku_id, s.code AS sku_code, s.name AS sku_name,
-              l.code AS location_code, l.name AS location_name, l.kind AS location_kind,
+              l.id AS location_id, l.code AS location_code, l.name AS location_name, l.kind AS location_kind,
               COALESCE(b.qty, 0) AS qty
        FROM skus s
        CROSS JOIN locations l
        LEFT JOIN stock_balances b ON b.sku_id = s.id AND b.location_id = l.id
        ORDER BY l.code`,
     );
-    const reservedBySku = await this.loadActiveReservedBySku(this.db.getPool());
+    const reservedByLocation = await this.loadActivePickReservedByLocation(this.db.getPool());
     return {
       items: result.rows.map((row) => {
         const qty = Number(row.qty);
-        const reservedQty =
-          row.location_kind === 'storage' ? (reservedBySku.get(row.sku_id) ?? 0) : 0;
+        const reservedQty = isReservableLocationKind(row.location_kind)
+          ? (reservedByLocation.get(`${row.sku_id}:${row.location_id}`) ?? 0)
+          : 0;
         return {
           skuCode: row.sku_code,
           skuName: row.sku_name,
@@ -135,8 +145,9 @@ export class WmsService {
           locationKind: row.location_kind,
           qty,
           reservedQty,
-          availableQty:
-            row.location_kind === 'storage' ? availableToReserve(qty, reservedQty) : 0,
+          availableQty: isReservableLocationKind(row.location_kind)
+            ? availableToReserve(qty, reservedQty)
+            : 0,
         };
       }),
     };
@@ -395,7 +406,7 @@ export class WmsService {
       if (!order) {
         throw new WmsError(HttpStatus.NOT_FOUND, 'order_not_found', 'Заказ не найден');
       }
-      await client.query(`SELECT id FROM skus WHERE id = $1 FOR UPDATE`, [order.sku_id]);
+      await this.lockSkuAndPickState(client, order.sku_id);
       if (order.status !== 'open') {
         throw orderAlreadyReserved();
       }
@@ -403,11 +414,15 @@ export class WmsService {
         throw reserveQtyMismatch();
       }
 
-      const availability = await this.loadSkuAvailability(client, order.sku_id, true);
-      if (availability.placedQty <= 0 && (availability.receivingQty > 0 || availability.holdQty > 0)) {
+      const availability = await this.loadSkuAvailability(client, order.sku_id);
+      if (
+        availability.placedQty <= 0 &&
+        (availability.receivingQty > 0 || availability.holdQty > 0 || availability.storageQty > 0)
+      ) {
         throw stockNotReservable();
       }
-      if (qty > availability.availableQty) {
+      const allocations = allocatePickReservation(qty, availability.pickCells);
+      if (!allocations) {
         throw insufficientAvailable();
       }
 
@@ -417,7 +432,10 @@ export class WmsService {
       );
       await client.query(`UPDATE fbs_orders SET status = 'reserved' WHERE id = $1`, [order.id]);
 
-      const remainingAvailable = availableToReserve(availability.placedQty, availability.reservedQty + qty);
+      const remainingAvailable = availableToReserve(
+        availability.placedQty,
+        availability.reservedQty + qty,
+      );
       const result = {
         commandId,
         type: 'reserve' as const,
@@ -428,6 +446,10 @@ export class WmsService {
         qty,
         reservedQty: qty,
         availableQty: remainingAvailable,
+        allocations: allocations.map((allocation) => ({
+          locationCode: allocation.locationCode,
+          qty: allocation.qty,
+        })),
         status: 'reserved',
         replayed: false,
       };
@@ -439,6 +461,11 @@ export class WmsService {
         skuId: order.sku_id,
         qty,
         result,
+      });
+      await this.insertPickAllocations(client, {
+        orderId: order.id,
+        skuId: order.sku_id,
+        allocations,
       });
 
       return result;
@@ -656,16 +683,38 @@ export class WmsService {
     return { ...existing.result, replayed: true };
   }
 
-  private async loadActiveReservedBySku(
+  private async loadActivePickReservedByLocation(
     executor: { query: PoolClient['query'] },
   ): Promise<Map<string, number>> {
-    const result = await executor.query<{ sku_id: string; qty: string | number }>(
-      `SELECT sku_id, COALESCE(SUM(qty), 0) AS qty
-       FROM stock_reservations
+    const result = await executor.query<{ sku_id: string; location_id: string; qty: string | number }>(
+      `SELECT sku_id, location_id, COALESCE(SUM(qty), 0) AS qty
+       FROM pick_reservations
        WHERE status = 'active'
-       GROUP BY sku_id`,
+       GROUP BY sku_id, location_id`,
     );
-    return new Map(result.rows.map((row) => [row.sku_id, Number(row.qty)]));
+    return new Map(
+      result.rows.map((row) => [`${row.sku_id}:${row.location_id}`, Number(row.qty)]),
+    );
+  }
+
+  private async lockSkuAndPickState(client: PoolClient, skuId: string): Promise<void> {
+    await client.query(`SELECT id FROM skus WHERE id = $1 FOR UPDATE`, [skuId]);
+    await client.query(
+      `SELECT b.location_id
+       FROM stock_balances b
+       JOIN locations l ON l.id = b.location_id
+       WHERE b.sku_id = $1 AND l.kind = 'pick'
+       ORDER BY b.location_id
+       FOR UPDATE OF b`,
+      [skuId],
+    );
+    await client.query(
+      `SELECT id FROM pick_reservations
+       WHERE sku_id = $1 AND status = 'active'
+       ORDER BY location_id, id
+       FOR UPDATE`,
+      [skuId],
+    );
   }
 
   private async loadActiveReservation(
@@ -686,50 +735,77 @@ export class WmsService {
   private async loadSkuAvailability(
     executor: { query: PoolClient['query'] },
     skuId: string,
-    lockRows = false,
   ): Promise<SkuAvailability> {
-    if (lockRows) {
-      await executor.query(
-        `SELECT b.sku_id
-         FROM stock_balances b
-         JOIN locations l ON l.id = b.location_id
-         WHERE b.sku_id = $1
-         FOR UPDATE OF b`,
-        [skuId],
-      );
-    }
-    const balances = await executor.query<{ kind: string; qty: number }>(
-      `SELECT l.kind, COALESCE(b.qty, 0) AS qty
+    const balances = await executor.query<{
+      location_id: string;
+      location_code: string;
+      kind: string;
+      active: boolean;
+      compatible: boolean;
+      priority: number | null;
+      qty: number;
+    }>(
+      `SELECT l.id AS location_id, l.code AS location_code, l.kind, l.active,
+              EXISTS (
+                SELECT 1 FROM sku_pick_compat c WHERE c.sku_id = $1 AND c.location_id = l.id
+              ) AS compatible,
+              p.priority,
+              COALESCE(b.qty, 0) AS qty
        FROM locations l
-       LEFT JOIN stock_balances b ON b.location_id = l.id AND b.sku_id = $1`,
+       LEFT JOIN stock_balances b ON b.location_id = l.id AND b.sku_id = $1
+       LEFT JOIN sku_pick_priorities p ON p.location_id = l.id AND p.sku_id = $1
+       ORDER BY p.priority NULLS LAST, l.code`,
       [skuId],
     );
+    const reservedByLocation = await this.loadActivePickReservedByLocation(executor);
     let placedQty = 0;
+    let reservedQty = 0;
+    let availableQty = 0;
     let receivingQty = 0;
     let holdQty = 0;
+    let storageQty = 0;
+    const pickCells: SkuAvailability['pickCells'] = [];
+    const eligiblePickRows = balances.rows
+      .filter(
+        (row) =>
+          row.kind === 'pick' && row.active && row.compatible && row.priority !== null,
+      )
+      .sort((left, right) => Number(left.priority) - Number(right.priority));
     for (const row of balances.rows) {
       const qty = Number(row.qty);
-      if (row.kind === 'storage') {
+      if (row.kind === 'pick') {
+        const cellReserved = reservedByLocation.get(`${skuId}:${row.location_id}`) ?? 0;
         placedQty += qty;
+        reservedQty += cellReserved;
       } else if (row.kind === 'receiving') {
         receivingQty += qty;
       } else if (row.kind === 'hold') {
         holdQty += qty;
+      } else if (row.kind === 'storage') {
+        storageQty += qty;
       }
     }
-    const reserved = await executor.query<{ qty: string | number }>(
-      `SELECT COALESCE(SUM(qty), 0) AS qty
-       FROM stock_reservations
-       WHERE sku_id = $1 AND status = 'active'`,
-      [skuId],
-    );
-    const reservedQty = Number(reserved.rows[0]?.qty ?? 0);
+    for (const row of eligiblePickRows) {
+      const qty = Number(row.qty);
+      const cellReserved = reservedByLocation.get(`${skuId}:${row.location_id}`) ?? 0;
+      const cellAvailable = availableToReserve(qty, cellReserved);
+      availableQty += cellAvailable;
+      pickCells.push({
+        locationId: row.location_id,
+        locationCode: row.location_code,
+        qty,
+        reservedQty: cellReserved,
+        availableQty: cellAvailable,
+      });
+    }
     return {
       placedQty,
       reservedQty,
-      availableQty: availableToReserve(placedQty, reservedQty),
+      availableQty,
       receivingQty,
       holdQty,
+      storageQty,
+      pickCells,
     };
   }
 
@@ -770,6 +846,35 @@ export class WmsService {
         );
       }
       throw error;
+    }
+  }
+
+  private async insertPickAllocations(
+    client: PoolClient,
+    input: {
+      orderId: string;
+      skuId: string;
+      allocations: Array<{ locationId: string; qty: number }>;
+    },
+  ): Promise<void> {
+    for (const allocation of input.allocations) {
+      try {
+        await client.query(
+          `INSERT INTO pick_reservations (id, order_id, sku_id, location_id, qty, status)
+           VALUES ($1, $2, $3, $4, $5, 'active')`,
+          [randomUUID(), input.orderId, input.skuId, allocation.locationId, allocation.qty],
+        );
+      } catch (error) {
+        const pgError = error as { code?: string };
+        if (pgError.code === '23505') {
+          throw new WmsError(
+            HttpStatus.CONFLICT,
+            'duplicate_command',
+            'Команда уже обрабатывается. Повторите запрос.',
+          );
+        }
+        throw error;
+      }
     }
   }
 

@@ -837,13 +837,23 @@ export class ReplenishmentService {
     reverseQty: number,
   ): Promise<void> {
     await client.query(`SELECT id FROM skus WHERE id = $1 FOR UPDATE`, [skuId]);
+    await client.query(
+      `SELECT b.location_id
+       FROM stock_balances b
+       JOIN locations l ON l.id = b.location_id
+       WHERE b.sku_id = $1 AND l.kind = 'pick'
+       ORDER BY b.location_id
+       FOR UPDATE OF b`,
+      [skuId],
+    );
     await this.lockStock(client, skuId, targetLocationId);
     await this.lockStock(client, skuId, sourceLocationId);
     await client.query(
       `SELECT id FROM pick_reservations
-       WHERE sku_id = $1 AND location_id = $2 AND status = 'active'
+       WHERE sku_id = $1 AND status = 'active'
+       ORDER BY location_id, id
        FOR UPDATE`,
-      [skuId, targetLocationId],
+      [skuId],
     );
     const targetQty = await this.locationQty(client, skuId, targetLocationId);
     const reservedQty = await this.pickReservedQty(client, skuId, targetLocationId, null);

@@ -46,7 +46,7 @@ export function stockNotReservable(): WmsError {
   return new WmsError(
     HttpStatus.CONFLICT,
     'stock_not_reservable',
-    'Резервировать можно только годный размещённый остаток. Товар на приёмке или в HOLD недоступен для резерва.',
+    'Резервировать можно только свободный остаток ячеек отбора. Товар на приёмке, хранении или в HOLD недоступен для резерва.',
   );
 }
 

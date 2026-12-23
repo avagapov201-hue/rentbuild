@@ -309,6 +309,38 @@ describe('fbs order reservation', () => {
       .expect(201);
   }
 
+  async function setPickBalance(locationId: string, qty: number): Promise<void> {
+    await db.query(
+      `INSERT INTO stock_balances (sku_id, location_id, qty)
+       VALUES ($1, $2, $3)
+       ON CONFLICT (sku_id, location_id) DO UPDATE SET qty = EXCLUDED.qty`,
+      [SYNTHETIC.skuId, locationId, qty],
+    );
+  }
+
+  async function pickAllocations(): Promise<
+    Array<{ order_id: string; location_id: string; qty: number; status: string }>
+  > {
+    const result = await db.query<{
+      order_id: string;
+      location_id: string;
+      qty: number;
+      status: string;
+    }>(
+      `SELECT order_id, location_id, qty, status
+       FROM pick_reservations
+       WHERE sku_id = $1
+       ORDER BY location_id, order_id`,
+      [SYNTHETIC.skuId],
+    );
+    return result.rows.map((row) => ({
+      order_id: row.order_id,
+      location_id: row.location_id,
+      qty: Number(row.qty),
+      status: row.status,
+    }));
+  }
+
   async function reservationCount(): Promise<number> {
     const result = await db.query<{ count: string }>(
       'SELECT COUNT(*)::text AS count FROM stock_reservations',
@@ -318,6 +350,7 @@ describe('fbs order reservation', () => {
 
   it('opens the synthetic FBS order and reserves placed available stock', async () => {
     await placeSyntheticStock();
+    await setPickBalance(SYNTHETIC.pickLocationAId, SYNTHETIC.expectedQty);
 
     const current = await request(app.getHttpServer()).get('/fbs-orders/current').expect(200);
     expect(current.body.order.code).toBe(SYNTHETIC.fbsOrderCode);
@@ -336,6 +369,9 @@ describe('fbs order reservation', () => {
     expect(reserved.body.qty).toBe(SYNTHETIC.fbsRequestedQty);
     expect(reserved.body.availableQty).toBe(SYNTHETIC.expectedQty - SYNTHETIC.fbsRequestedQty);
     expect(reserved.body.replayed).toBe(false);
+    expect(reserved.body.allocations).toEqual([
+      { locationCode: SYNTHETIC.pickLocationACode, qty: SYNTHETIC.fbsRequestedQty },
+    ]);
 
     const after = await request(app.getHttpServer()).get('/fbs-orders/current').expect(200);
     expect(after.body.order.status).toBe('reserved');
@@ -343,6 +379,14 @@ describe('fbs order reservation', () => {
     expect(after.body.order.reservation.qty).toBe(SYNTHETIC.fbsRequestedQty);
     expect(after.body.order.availableQty).toBe(SYNTHETIC.expectedQty - SYNTHETIC.fbsRequestedQty);
     expect(await reservationCount()).toBe(1);
+    expect(await pickAllocations()).toEqual([
+      {
+        order_id: SYNTHETIC.fbsOrderId,
+        location_id: SYNTHETIC.pickLocationAId,
+        qty: SYNTHETIC.fbsRequestedQty,
+        status: 'active',
+      },
+    ]);
     expect(await stockByLocation()).toEqual({
       'LOC-HOLD': 0,
       'LOC-RECEIVING': 0,
@@ -352,6 +396,7 @@ describe('fbs order reservation', () => {
 
   it('does not create a second reservation when the same command is repeated', async () => {
     await placeSyntheticStock();
+    await setPickBalance(SYNTHETIC.pickLocationAId, SYNTHETIC.expectedQty);
     const payload = { commandId: 'cmd-reserve-replay', qty: SYNTHETIC.fbsRequestedQty };
 
     const first = await request(app.getHttpServer())
@@ -367,6 +412,7 @@ describe('fbs order reservation', () => {
     expect(replay.body.replayed).toBe(true);
     expect(replay.body.qty).toBe(SYNTHETIC.fbsRequestedQty);
     expect(await reservationCount()).toBe(1);
+    expect(await pickAllocations()).toHaveLength(1);
 
     const current = await request(app.getHttpServer()).get('/fbs-orders/current').expect(200);
     expect(current.body.order.line.reservedQty).toBe(SYNTHETIC.fbsRequestedQty);
@@ -375,10 +421,7 @@ describe('fbs order reservation', () => {
 
   it('rejects a reservation that exceeds available stock without changing accounting', async () => {
     await placeSyntheticStock();
-    await db.query(
-      `UPDATE stock_balances SET qty = $2 WHERE sku_id = $1 AND location_id = $3`,
-      [SYNTHETIC.skuId, SYNTHETIC.fbsRequestedQty - 1, SYNTHETIC.storageLocationId],
-    );
+    await setPickBalance(SYNTHETIC.pickLocationAId, SYNTHETIC.fbsRequestedQty - 1);
 
     const response = await request(app.getHttpServer())
       .post(`/fbs-orders/${SYNTHETIC.fbsOrderId}/reserve`)
@@ -388,6 +431,7 @@ describe('fbs order reservation', () => {
     expect(response.body.error).toBe('insufficient_available');
     expect(response.body.message).toMatch(/доступного остатка/i);
     expect(await reservationCount()).toBe(0);
+    expect(await pickAllocations()).toEqual([]);
 
     const current = await request(app.getHttpServer()).get('/fbs-orders/current').expect(200);
     expect(current.body.order.status).toBe('open');
@@ -396,7 +440,7 @@ describe('fbs order reservation', () => {
     expect(await stockByLocation()).toEqual({
       'LOC-HOLD': 0,
       'LOC-RECEIVING': 0,
-      'LOC-STORAGE-A': SYNTHETIC.fbsRequestedQty - 1,
+      'LOC-STORAGE-A': SYNTHETIC.expectedQty,
     });
   });
 
@@ -412,8 +456,9 @@ describe('fbs order reservation', () => {
       .expect(409);
 
     expect(response.body.error).toBe('stock_not_reservable');
-    expect(response.body.message).toMatch(/приёмке или в HOLD/i);
+    expect(response.body.message).toMatch(/приёмке, хранении или в HOLD/i);
     expect(await reservationCount()).toBe(0);
+    expect(await pickAllocations()).toEqual([]);
     expect(await stockByLocation()).toEqual({
       'LOC-HOLD': 0,
       'LOC-RECEIVING': SYNTHETIC.expectedQty,
@@ -444,6 +489,7 @@ describe('fbs order reservation', () => {
 
     expect(response.body.error).toBe('stock_not_reservable');
     expect(await reservationCount()).toBe(0);
+    expect(await pickAllocations()).toEqual([]);
     expect(await stockByLocation()).toEqual({
       'LOC-HOLD': SYNTHETIC.expectedQty,
       'LOC-RECEIVING': 0,
@@ -454,8 +500,64 @@ describe('fbs order reservation', () => {
     expect(current.body.order.availableQty).toBe(0);
   });
 
+  it('splits a full reservation across pick cells by SKU priority', async () => {
+    await db.query(`UPDATE fbs_order_lines SET requested_qty = 9 WHERE id = $1`, [
+      SYNTHETIC.fbsOrderLineId,
+    ]);
+    await setPickBalance(SYNTHETIC.pickLocationAId, 5);
+    await setPickBalance(SYNTHETIC.pickLocationBId, 6);
+
+    const reserved = await request(app.getHttpServer())
+      .post(`/fbs-orders/${SYNTHETIC.fbsOrderId}/reserve`)
+      .send({ commandId: 'cmd-reserve-split', qty: 9 })
+      .expect(201);
+
+    expect(reserved.body.allocations).toEqual([
+      { locationCode: SYNTHETIC.pickLocationACode, qty: 5 },
+      { locationCode: SYNTHETIC.pickLocationBCode, qty: 4 },
+    ]);
+    expect(await reservationCount()).toBe(1);
+    expect(await pickAllocations()).toEqual([
+      {
+        order_id: SYNTHETIC.fbsOrderId,
+        location_id: SYNTHETIC.pickLocationAId,
+        qty: 5,
+        status: 'active',
+      },
+      {
+        order_id: SYNTHETIC.fbsOrderId,
+        location_id: SYNTHETIC.pickLocationBId,
+        qty: 4,
+        status: 'active',
+      },
+    ]);
+  });
+
+  it('rejects the whole line when combined free pick stock is short', async () => {
+    await db.query(`UPDATE fbs_order_lines SET requested_qty = 9 WHERE id = $1`, [
+      SYNTHETIC.fbsOrderLineId,
+    ]);
+    await setPickBalance(SYNTHETIC.pickLocationAId, 3);
+    await setPickBalance(SYNTHETIC.pickLocationBId, 2);
+    await setPickBalance(SYNTHETIC.storageLocationId, 20);
+
+    const response = await request(app.getHttpServer())
+      .post(`/fbs-orders/${SYNTHETIC.fbsOrderId}/reserve`)
+      .send({ commandId: 'cmd-reserve-split-short', qty: 9 })
+      .expect(409);
+
+    expect(response.body.error).toBe('insufficient_available');
+    expect(await reservationCount()).toBe(0);
+    expect(await pickAllocations()).toEqual([]);
+    const current = await request(app.getHttpServer()).get('/fbs-orders/current').expect(200);
+    expect(current.body.order.status).toBe('open');
+    expect(current.body.order.line.reservedQty).toBe(0);
+    expect(current.body.order.availableQty).toBe(5);
+  });
+
   it('keeps the reservation after reconnecting to PostgreSQL', async () => {
     await placeSyntheticStock();
+    await setPickBalance(SYNTHETIC.pickLocationAId, SYNTHETIC.expectedQty);
     await request(app.getHttpServer())
       .post(`/fbs-orders/${SYNTHETIC.fbsOrderId}/reserve`)
       .send({ commandId: 'cmd-reserve-persist', qty: SYNTHETIC.fbsRequestedQty })
@@ -475,5 +577,6 @@ describe('fbs order reservation', () => {
     expect(current.body.order.line.reservedQty).toBe(SYNTHETIC.fbsRequestedQty);
     expect(current.body.order.availableQty).toBe(SYNTHETIC.expectedQty - SYNTHETIC.fbsRequestedQty);
     expect(await reservationCount()).toBe(1);
+    expect(await pickAllocations()).toHaveLength(1);
   });
 });
