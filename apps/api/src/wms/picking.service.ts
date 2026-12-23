@@ -128,136 +128,236 @@ export class PickingService {
     }
     const picks = this.parsePicks(body.picks);
 
-    return this.db.withTransaction(async (client) => {
+    return this.withTaskAdvisoryLock(taskId, async () => {
       const fingerprint = this.fingerprintCommand({ action: 'confirm', taskId, picks });
-      const replay = await this.replayCommand(client, commandId, 'confirm', fingerprint, taskId);
-      if (replay) {
-        return replay;
-      }
-      await this.assertCommandFree(client, commandId);
+      const prepared = await this.db.withTransaction(async (client) => {
+        const replay = await this.replayCommand(client, commandId, 'confirm', fingerprint, taskId);
+        if (replay) {
+          return { replay };
+        }
+        await this.assertCommandFree(client, commandId);
 
-      const task = await this.lockTask(client, taskId);
-      if (!task) {
-        throw new WmsError(HttpStatus.NOT_FOUND, 'pick_task_not_found', 'Задание отбора не найдено');
-      }
-      const replayAfterLock = await this.replayCommand(client, commandId, 'confirm', fingerprint, taskId);
-      if (replayAfterLock) {
-        return replayAfterLock;
-      }
-      await this.assertCommandFree(client, commandId);
-      if (task.status === 'completed') {
-        throw pickTaskConflict('Задание уже выполнено. Новое подтверждение отклонено.');
-      }
-
-      const order = await this.lockOrder(client, task.order_id);
-      if (!order) {
-        throw new WmsError(HttpStatus.NOT_FOUND, 'order_not_found', 'Заказ не найден');
-      }
-      if (order.status !== 'reserved') {
-        throw pickNotReady('Отбор доступен только для зарезервированного заказа.');
-      }
-
-      const lines = await this.loadLines(client, order.id);
-      const skuIds = [...new Set(lines.map((line) => line.sku_id))].sort();
-      for (const skuId of skuIds) {
-        await this.lockSkuPickState(client, skuId);
-      }
-      await client.query(
-        `SELECT qty FROM stock_balances WHERE location_id = $1 ORDER BY sku_id FOR UPDATE`,
-        [SYNTHETIC.packLocationId],
-      );
-
-      const allocations = await this.loadActiveAllocations(client, order.id);
-      if (allocations.length === 0) {
-        throw pickNotReady('Активная allocation отсутствует. Подтверждение отклонено.');
-      }
-
-      const decision = evaluatePickConfirm(allocations, picks);
-      if (!decision.ok && decision.kind === 'sku') {
-        throw pickSkuMismatch();
-      }
-      if (!decision.ok && decision.kind === 'cell') {
-        throw pickCellMismatch();
-      }
-      if (!decision.ok && decision.kind === 'overpick') {
-        throw pickOverQty();
-      }
-      if (!decision.ok) {
-        throw pickNotReady('Подтверждение отбора отклонено.');
-      }
-
-      const completeSkuCodes = new Set(decision.completeSkuCodes);
-      const hasShortage = decision.shortageSkuCodes.length > 0;
-      const allocationsToPost = allocations.filter((allocation) =>
-        completeSkuCodes.has(allocation.skuCode),
-      );
-
-      if (allocationsToPost.length === 0 && hasShortage) {
-        const result = {
+        const task = await this.lockTask(client, taskId);
+        if (!task) {
+          throw new WmsError(HttpStatus.NOT_FOUND, 'pick_task_not_found', 'Задание отбора не найдено');
+        }
+        const replayAfterLock = await this.replayCommand(
+          client,
           commandId,
-          type: 'confirm' as const,
+          'confirm',
+          fingerprint,
+          taskId,
+        );
+        if (replayAfterLock) {
+          return { replay: replayAfterLock };
+        }
+        await this.assertCommandFree(client, commandId);
+        this.assertTaskAcceptsNewConfirm(task);
+
+        const order = await this.lockOrder(client, task.order_id);
+        if (!order) {
+          throw new WmsError(HttpStatus.NOT_FOUND, 'order_not_found', 'Заказ не найден');
+        }
+        if (order.status !== 'reserved') {
+          throw pickNotReady('Отбор доступен только для зарезервированного заказа.');
+        }
+
+        const lines = await this.loadLines(client, order.id);
+        const skuIds = [...new Set(lines.map((line) => line.sku_id))].sort();
+        for (const skuId of skuIds) {
+          await this.lockSkuPickState(client, skuId);
+        }
+        await client.query(
+          `SELECT qty FROM stock_balances WHERE location_id = $1 ORDER BY sku_id FOR UPDATE`,
+          [SYNTHETIC.packLocationId],
+        );
+
+        const allocations = await this.loadActiveAllocations(client, order.id);
+        if (allocations.length === 0) {
+          throw pickNotReady('Активная allocation отсутствует. Подтверждение отклонено.');
+        }
+
+        const decision = evaluatePickConfirm(allocations, picks);
+        if (!decision.ok && decision.kind === 'sku') {
+          throw pickSkuMismatch();
+        }
+        if (!decision.ok && decision.kind === 'cell') {
+          throw pickCellMismatch();
+        }
+        if (!decision.ok && decision.kind === 'overpick') {
+          throw pickOverQty();
+        }
+        if (!decision.ok) {
+          throw pickNotReady('Подтверждение отбора отклонено.');
+        }
+
+        const completeSkuCodes = new Set(decision.completeSkuCodes);
+        const hasShortage = decision.shortageSkuCodes.length > 0;
+        const allocationsToPost = allocations.filter((allocation) =>
+          completeSkuCodes.has(allocation.skuCode),
+        );
+
+        if (allocationsToPost.length === 0 && hasShortage) {
+          const result = {
+            commandId,
+            type: 'confirm' as const,
+            taskId: task.id,
+            orderId: order.id,
+            status: 'exception',
+            exceptionCode: 'pick_shortage',
+            exceptionMessage:
+              'Недобор: строка отклонена целиком, резерв сохранён, задание переведено в исключение.',
+            moved: false,
+            replayed: false,
+          };
+          await client.query(
+            `UPDATE picking_tasks
+             SET status = 'exception', exception_code = $2, exception_message = $3, result = $4::jsonb, updated_at = now()
+             WHERE id = $1`,
+            [task.id, result.exceptionCode, result.exceptionMessage, JSON.stringify(result)],
+          );
+          await this.insertCommand(client, commandId, task.id, 'confirm', fingerprint, result);
+          return { result };
+        }
+
+        return {
           taskId: task.id,
           orderId: order.id,
-          status: 'exception',
-          exceptionCode: 'pick_shortage',
-          exceptionMessage:
-            'Недобор: строка отклонена целиком, резерв сохранён, задание переведено в исключение.',
-          moved: false,
-          replayed: false,
+          hasShortage,
+          allocationsToPost,
         };
-        await client.query(
-          `UPDATE picking_tasks
-           SET status = 'exception', exception_code = $2, exception_message = $3, result = $4::jsonb, updated_at = now()
-           WHERE id = $1`,
-          [task.id, result.exceptionCode, result.exceptionMessage, JSON.stringify(result)],
-        );
-        await this.insertCommand(client, commandId, task.id, 'confirm', fingerprint, result);
-        return result;
-      }
-
-      const movements = await this.postCompleteLines(client, {
-        commandId,
-        taskId: task.id,
-        orderId: order.id,
-        allocations: allocationsToPost,
       });
 
-      const remainingAllocations = await this.loadActiveAllocations(client, order.id);
-      if (remainingAllocations.length === 0 && !hasShortage) {
-        await client.query(`UPDATE fbs_orders SET status = 'ready_to_pack' WHERE id = $1`, [order.id]);
-        const result = {
-          commandId,
-          type: 'confirm' as const,
-          taskId: task.id,
-          orderId: order.id,
-          orderCode: order.code,
-          status: 'ready_to_pack',
-          packLocationCode: SYNTHETIC.packLocationCode,
-          movements,
-          moved: true,
-          replayed: false,
-        };
-        await client.query(
-          `UPDATE picking_tasks
-           SET status = 'completed', exception_code = NULL, exception_message = NULL, result = $2::jsonb, updated_at = now()
-           WHERE id = $1`,
-          [task.id, JSON.stringify(result)],
-        );
-        await this.insertCommand(client, commandId, task.id, 'confirm', fingerprint, result);
-        return result;
+      if ('replay' in prepared && prepared.replay) {
+        return prepared.replay;
+      }
+      if ('result' in prepared && prepared.result) {
+        return prepared.result;
       }
 
-      if (hasShortage) {
+      const movements: Array<{
+        skuCode: string;
+        fromLocationCode: string;
+        toLocationCode: string;
+        qty: number;
+      }> = [];
+      let operationIndex = 0;
+      for (const skuAllocations of this.groupAllocationsBySku(prepared.allocationsToPost)) {
+        const lineMovements = await this.db.withTransaction(async (client) => {
+          const task = await this.lockTask(client, prepared.taskId);
+          if (!task) {
+            throw new WmsError(HttpStatus.NOT_FOUND, 'pick_task_not_found', 'Задание отбора не найдено');
+          }
+          this.assertTaskAcceptsNewConfirm(task);
+
+          const order = await this.lockOrder(client, prepared.orderId);
+          if (!order) {
+            throw new WmsError(HttpStatus.NOT_FOUND, 'order_not_found', 'Заказ не найден');
+          }
+          if (order.status !== 'reserved') {
+            throw pickNotReady('Отбор доступен только для зарезервированного заказа.');
+          }
+
+          await this.lockSkuPickState(client, skuAllocations[0].skuId);
+          await client.query(
+            `SELECT qty FROM stock_balances WHERE location_id = $1 AND sku_id = $2 FOR UPDATE`,
+            [SYNTHETIC.packLocationId, skuAllocations[0].skuId],
+          );
+
+          const activeAllocations = (await this.loadActiveAllocations(client, prepared.orderId)).filter(
+            (allocation) => allocation.skuId === skuAllocations[0].skuId,
+          );
+          if (activeAllocations.length === 0) {
+            throw pickNotReady('Активная allocation отсутствует. Подтверждение отклонено.');
+          }
+
+          return this.postCompleteLines(client, {
+            commandId,
+            taskId: prepared.taskId,
+            orderId: prepared.orderId,
+            allocations: activeAllocations,
+            startIndex: operationIndex,
+          });
+        });
+        movements.push(...lineMovements);
+        operationIndex += lineMovements.length;
+      }
+
+      return this.db.withTransaction(async (client) => {
+        const replay = await this.replayCommand(client, commandId, 'confirm', fingerprint, taskId);
+        if (replay) {
+          return replay;
+        }
+
+        const task = await this.lockTask(client, prepared.taskId);
+        if (!task) {
+          throw new WmsError(HttpStatus.NOT_FOUND, 'pick_task_not_found', 'Задание отбора не найдено');
+        }
+        this.assertTaskAcceptsNewConfirm(task);
+
+        const order = await this.lockOrder(client, prepared.orderId);
+        if (!order) {
+          throw new WmsError(HttpStatus.NOT_FOUND, 'order_not_found', 'Заказ не найден');
+        }
+
+        const remainingAllocations = await this.loadActiveAllocations(client, order.id);
+        if (remainingAllocations.length === 0 && !prepared.hasShortage) {
+          await client.query(`UPDATE fbs_orders SET status = 'ready_to_pack' WHERE id = $1`, [order.id]);
+          const result = {
+            commandId,
+            type: 'confirm' as const,
+            taskId: task.id,
+            orderId: order.id,
+            orderCode: order.code,
+            status: 'ready_to_pack',
+            packLocationCode: SYNTHETIC.packLocationCode,
+            movements,
+            moved: true,
+            replayed: false,
+          };
+          await client.query(
+            `UPDATE picking_tasks
+             SET status = 'completed', exception_code = NULL, exception_message = NULL, result = $2::jsonb, updated_at = now()
+             WHERE id = $1`,
+            [task.id, JSON.stringify(result)],
+          );
+          await this.insertCommand(client, commandId, task.id, 'confirm', fingerprint, result);
+          return result;
+        }
+
+        if (prepared.hasShortage) {
+          const result = {
+            commandId,
+            type: 'confirm' as const,
+            taskId: task.id,
+            orderId: order.id,
+            orderCode: order.code,
+            status: 'exception',
+            exceptionCode: 'pick_shortage',
+            exceptionMessage:
+              'Недобор: строка отклонена целиком, резерв сохранён, задание переведено в исключение.',
+            packLocationCode: SYNTHETIC.packLocationCode,
+            movements,
+            moved: movements.length > 0,
+            replayed: false,
+          };
+          await client.query(
+            `UPDATE picking_tasks
+             SET status = 'exception', exception_code = $2, exception_message = $3, result = $4::jsonb, updated_at = now()
+             WHERE id = $1`,
+            [task.id, result.exceptionCode, result.exceptionMessage, JSON.stringify(result)],
+          );
+          await this.insertCommand(client, commandId, task.id, 'confirm', fingerprint, result);
+          return result;
+        }
+
         const result = {
           commandId,
           type: 'confirm' as const,
           taskId: task.id,
           orderId: order.id,
           orderCode: order.code,
-          status: 'exception',
-          exceptionCode: 'pick_shortage',
-          exceptionMessage:
-            'Недобор: строка отклонена целиком, резерв сохранён, задание переведено в исключение.',
+          status: 'reserved',
           packLocationCode: SYNTHETIC.packLocationCode,
           movements,
           moved: movements.length > 0,
@@ -265,34 +365,13 @@ export class PickingService {
         };
         await client.query(
           `UPDATE picking_tasks
-           SET status = 'exception', exception_code = $2, exception_message = $3, result = $4::jsonb, updated_at = now()
+           SET status = 'open', exception_code = NULL, exception_message = NULL, result = $2::jsonb, updated_at = now()
            WHERE id = $1`,
-          [task.id, result.exceptionCode, result.exceptionMessage, JSON.stringify(result)],
+          [task.id, JSON.stringify(result)],
         );
         await this.insertCommand(client, commandId, task.id, 'confirm', fingerprint, result);
         return result;
-      }
-
-      const result = {
-        commandId,
-        type: 'confirm' as const,
-        taskId: task.id,
-        orderId: order.id,
-        orderCode: order.code,
-        status: 'reserved',
-        packLocationCode: SYNTHETIC.packLocationCode,
-        movements,
-        moved: movements.length > 0,
-        replayed: false,
-      };
-      await client.query(
-        `UPDATE picking_tasks
-         SET status = 'open', exception_code = NULL, exception_message = NULL, result = $2::jsonb, updated_at = now()
-         WHERE id = $1`,
-        [task.id, JSON.stringify(result)],
-      );
-      await this.insertCommand(client, commandId, task.id, 'confirm', fingerprint, result);
-      return result;
+      });
     });
   }
 
@@ -303,6 +382,7 @@ export class PickingService {
       taskId: string;
       orderId: string;
       allocations: PickAllocation[];
+      startIndex?: number;
     },
   ): Promise<
     Array<{
@@ -319,6 +399,7 @@ export class PickingService {
       qty: number;
     }> = [];
     const postedSkuIds = new Set<string>();
+    const startIndex = input.startIndex ?? 0;
 
     for (const [index, allocation] of input.allocations.entries()) {
       const sourceQty = await this.lockStock(client, allocation.skuId, allocation.locationId);
@@ -350,7 +431,7 @@ export class PickingService {
         toLocationCode: SYNTHETIC.packLocationCode,
       };
       await this.insertPickOperation(client, {
-        commandId: `${input.commandId}#${index + 1}`,
+        commandId: `${input.commandId}#${startIndex + index + 1}`,
         skuId: allocation.skuId,
         qty: allocation.qty,
         fromLocationId: allocation.locationId,
@@ -382,6 +463,45 @@ export class PickingService {
     }
 
     return movements;
+  }
+
+  private assertTaskAcceptsNewConfirm(task: TaskRow): void {
+    if (task.status === 'completed') {
+      throw pickTaskConflict('Задание уже выполнено. Новое подтверждение отклонено.');
+    }
+    if (task.status === 'exception') {
+      throw pickTaskConflict('Задание в исключении. Новое подтверждение отклонено.');
+    }
+  }
+
+  private groupAllocationsBySku(allocations: PickAllocation[]): PickAllocation[][] {
+    const groups: PickAllocation[][] = [];
+    for (const allocation of allocations) {
+      const last = groups[groups.length - 1];
+      if (last && last[0].skuId === allocation.skuId) {
+        last.push(allocation);
+      } else {
+        groups.push([allocation]);
+      }
+    }
+    return groups;
+  }
+
+  private async withTaskAdvisoryLock<T>(taskId: string, fn: () => Promise<T>): Promise<T> {
+    const digest = createHash('sha256').update(`pick-confirm:${taskId}`).digest();
+    const key1 = digest.readInt32BE(0);
+    const key2 = digest.readInt32BE(4);
+    const client = await this.db.getPool().connect();
+    try {
+      await client.query('SELECT pg_advisory_lock($1, $2)', [key1, key2]);
+      return await fn();
+    } finally {
+      try {
+        await client.query('SELECT pg_advisory_unlock($1, $2)', [key1, key2]);
+      } finally {
+        client.release();
+      }
+    }
   }
 
   private parsePicks(value: unknown): SubmittedPick[] {

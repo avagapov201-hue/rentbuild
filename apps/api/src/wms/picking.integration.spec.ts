@@ -1091,4 +1091,151 @@ describe('synthetic fbs picking', () => {
     expect(packAttempt.status).toBe(404);
     expect(shipAttempt.status).toBe(404);
   });
+
+  it('rejects a new confirm after exception without changing stock, lots, reservations or the task', async () => {
+    await reservePickOrder();
+    await seedCoveringLotsForReservedOrder();
+    const taskId = await currentTaskId();
+
+    const shortage = await request(app.getHttpServer())
+      .post(`/picks/${taskId}/confirm`)
+      .send({
+        commandId: 'cmd-pick-exception-then-retry',
+        picks: [
+          {
+            skuCode: SYNTHETIC.skuCode,
+            locationCode: SYNTHETIC.pickLocationACode,
+            qty: SYNTHETIC.pickOrderSku1Qty - 1,
+          },
+          {
+            skuCode: SYNTHETIC.sku2Code,
+            locationCode: SYNTHETIC.pickLocationACode,
+            qty: SYNTHETIC.pickOrderSku2Qty,
+          },
+        ],
+      })
+      .expect(201);
+    expect(shortage.body.status).toBe('exception');
+
+    const afterException = await snapshot();
+    const afterExceptionLots = await lotSnapshot();
+    const afterExceptionState = await orderAndTaskState();
+    expect(afterExceptionState.taskStatus).toBe('exception');
+    expect(afterExceptionState.orderStatus).toBe('reserved');
+
+    const rejected = await request(app.getHttpServer())
+      .post(`/picks/${taskId}/confirm`)
+      .send({ commandId: 'cmd-pick-after-exception', picks: fullPicks() })
+      .expect(409);
+    expect(rejected.body.error).toBe('pick_task_conflict');
+
+    const afterRejected = await snapshot();
+    expect(afterRejected.balances).toEqual(afterException.balances);
+    expect(afterRejected.pickReservations).toEqual(afterException.pickReservations);
+    expect(afterRejected.stockReservations).toEqual(afterException.stockReservations);
+    expect(afterRejected.operations).toEqual(afterException.operations);
+    expect(await lotSnapshot()).toEqual(afterExceptionLots);
+    expect(afterRejected.pickReservations.find((row) => row.sku_id === SYNTHETIC.skuId)?.status).toBe(
+      'active',
+    );
+    expect(afterRejected.stockReservations.find((row) => row.sku_id === SYNTHETIC.skuId)?.status).toBe(
+      'active',
+    );
+    expect(await qtyAt(SYNTHETIC.skuId, SYNTHETIC.packLocationId)).toBe(0);
+    expect(await qtyAt(SYNTHETIC.sku2Id, SYNTHETIC.packLocationId)).toBe(SYNTHETIC.pickOrderSku2Qty);
+
+    const stored = await db.query(`SELECT 1 FROM picking_commands WHERE command_id = $1`, [
+      'cmd-pick-after-exception',
+    ]);
+    expect(stored.rowCount).toBe(0);
+
+    const state = await orderAndTaskState();
+    expect(state.taskStatus).toBe('exception');
+    expect(state.orderStatus).toBe('reserved');
+    expect(state.orderStatus).not.toBe('ready_to_pack');
+    const task = await db.query<{ status: string }>(`SELECT status FROM picking_tasks WHERE id = $1`, [
+      taskId,
+    ]);
+    expect(task.rows[0]?.status).toBe('exception');
+  });
+
+  it('keeps a posted SKU line when the next full line fails inside one multi-line confirm', async () => {
+    await reservePickOrder();
+    await seedCoveringLotsForReservedOrder();
+    const taskId = await currentTaskId();
+    const before = await snapshot();
+
+    await db.query(`
+      CREATE OR REPLACE FUNCTION rentbuild_test_fail_pick_sku2() RETURNS trigger AS $$
+      BEGIN
+        IF NEW.type = 'pick' AND NEW.sku_id = '${SYNTHETIC.sku2Id}' THEN
+          RAISE EXCEPTION 'rentbuild_test_fail_pick_sku2';
+        END IF;
+        RETURN NEW;
+      END;
+      $$ LANGUAGE plpgsql
+    `);
+    await db.query(`
+      CREATE TRIGGER rentbuild_test_fail_pick_sku2
+      BEFORE INSERT ON operations
+      FOR EACH ROW
+      EXECUTE PROCEDURE rentbuild_test_fail_pick_sku2()
+    `);
+
+    try {
+      const failed = await request(app.getHttpServer())
+        .post(`/picks/${taskId}/confirm`)
+        .send({ commandId: 'cmd-pick-multiline-fail-sku2', picks: fullPicks() });
+      expect(failed.status).toBeGreaterThanOrEqual(500);
+
+      const afterFail = await snapshot();
+      expect(await qtyAt(SYNTHETIC.skuId, SYNTHETIC.pickLocationAId)).toBe(
+        6 - SYNTHETIC.pickOrderSku1Qty,
+      );
+      expect(await qtyAt(SYNTHETIC.skuId, SYNTHETIC.packLocationId)).toBe(SYNTHETIC.pickOrderSku1Qty);
+      expect(await qtyAt(SYNTHETIC.sku2Id, SYNTHETIC.pickLocationAId)).toBe(4);
+      expect(await qtyAt(SYNTHETIC.sku2Id, SYNTHETIC.packLocationId)).toBe(0);
+      expect(await lotQtyAt(SYNTHETIC.skuId, SYNTHETIC.pickLocationAId, 'LOT-PICK-001')).toBe(
+        6 - SYNTHETIC.pickOrderSku1Qty,
+      );
+      expect(await lotQtyAt(SYNTHETIC.skuId, SYNTHETIC.packLocationId, 'LOT-PICK-001')).toBe(
+        SYNTHETIC.pickOrderSku1Qty,
+      );
+      expect(await lotQtyAt(SYNTHETIC.sku2Id, SYNTHETIC.pickLocationAId, 'LOT-PICK-002')).toBe(4);
+      expect(await lotQtyAt(SYNTHETIC.sku2Id, SYNTHETIC.packLocationId, 'LOT-PICK-002')).toBe(0);
+      expect(afterFail.operations.filter((row) => row.type === 'pick')).toHaveLength(1);
+      expect(afterFail.pickReservations).toEqual([
+        {
+          sku_id: SYNTHETIC.skuId,
+          location_id: SYNTHETIC.pickLocationAId,
+          qty: SYNTHETIC.pickOrderSku1Qty,
+          status: 'consumed',
+        },
+        {
+          sku_id: SYNTHETIC.sku2Id,
+          location_id: SYNTHETIC.pickLocationAId,
+          qty: SYNTHETIC.pickOrderSku2Qty,
+          status: 'active',
+        },
+      ]);
+      expect(afterFail.stockReservations).toEqual([
+        { sku_id: SYNTHETIC.skuId, qty: SYNTHETIC.pickOrderSku1Qty, status: 'consumed' },
+        { sku_id: SYNTHETIC.sku2Id, qty: SYNTHETIC.pickOrderSku2Qty, status: 'active' },
+      ]);
+      expect(before.operations).toHaveLength(0);
+
+      const stored = await db.query(`SELECT 1 FROM picking_commands WHERE command_id = $1`, [
+        'cmd-pick-multiline-fail-sku2',
+      ]);
+      expect(stored.rowCount).toBe(0);
+
+      const state = await orderAndTaskState();
+      expect(state.orderStatus).toBe('reserved');
+      expect(state.orderStatus).not.toBe('ready_to_pack');
+      expect(state.taskStatus).toBe('open');
+    } finally {
+      await db.query(`DROP TRIGGER IF EXISTS rentbuild_test_fail_pick_sku2 ON operations`);
+      await db.query(`DROP FUNCTION IF EXISTS rentbuild_test_fail_pick_sku2()`);
+    }
+  });
 });
