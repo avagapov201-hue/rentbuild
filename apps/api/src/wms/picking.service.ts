@@ -19,6 +19,7 @@ import {
   pickNotReady,
   pickOverQty,
   pickSkuMismatch,
+  pickLotCoverageMismatch,
   pickTaskConflict,
   WmsError,
 } from './wms.errors';
@@ -139,6 +140,11 @@ export class PickingService {
       if (!task) {
         throw new WmsError(HttpStatus.NOT_FOUND, 'pick_task_not_found', 'Задание отбора не найдено');
       }
+      const replayAfterLock = await this.replayCommand(client, commandId, 'confirm', fingerprint, taskId);
+      if (replayAfterLock) {
+        return replayAfterLock;
+      }
+      await this.assertCommandFree(client, commandId);
       if (task.status === 'completed') {
         throw pickTaskConflict('Задание уже выполнено. Новое подтверждение отклонено.');
       }
@@ -515,6 +521,10 @@ export class PickingService {
     if (lots.rows.length === 0) {
       return;
     }
+    const availableQty = lots.rows.reduce((sum, lot) => sum + Number(lot.qty), 0);
+    if (availableQty < qty) {
+      throw pickLotCoverageMismatch();
+    }
     let remaining = qty;
     for (const lot of lots.rows) {
       if (remaining <= 0) {
@@ -530,6 +540,9 @@ export class PickingService {
         [randomUUID(), skuId, toLocationId, lot.lot_code, lot.expires_on, lot.quality, take],
       );
       remaining -= take;
+    }
+    if (remaining > 0) {
+      throw pickLotCoverageMismatch();
     }
   }
 

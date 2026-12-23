@@ -133,3 +133,11 @@ export function pickNotReady(message: string): WmsError {
 export function pickTaskConflict(message: string): WmsError {
   return new WmsError(HttpStatus.CONFLICT, 'pick_task_conflict', message);
 }
+
+export function pickLotCoverageMismatch(): WmsError {
+  return new WmsError(
+    HttpStatus.CONFLICT,
+    'insufficient_lot_qty',
+    'Количество партий не покрывает перемещаемый остаток. Учёт не изменён.',
+  );
+}
