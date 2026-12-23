@@ -165,6 +165,11 @@ describe('synthetic fbs picking', () => {
       .expect(201);
   }
 
+  async function seedCoveringLotsForReservedOrder(): Promise<void> {
+    await setLot(SYNTHETIC.skuId, SYNTHETIC.pickLocationAId, 'LOT-PICK-001', 6);
+    await setLot(SYNTHETIC.sku2Id, SYNTHETIC.pickLocationAId, 'LOT-PICK-002', 4);
+  }
+
   async function currentTaskId(): Promise<string> {
     const current = await request(app.getHttpServer()).get('/picks/current').expect(200);
     expect(current.body.pickable).toBe(true);
@@ -189,6 +194,7 @@ describe('synthetic fbs picking', () => {
 
   it('picks a reserved two-SKU order into PACK-01 and consumes allocations', async () => {
     await reservePickOrder();
+    await seedCoveringLotsForReservedOrder();
     const before = await snapshot();
     const taskId = await currentTaskId();
 
@@ -229,6 +235,9 @@ describe('synthetic fbs picking', () => {
     await setBalance(SYNTHETIC.skuId, SYNTHETIC.pickLocationBId, 6);
     await setBalance(SYNTHETIC.skuId, SYNTHETIC.pickLocationCId, 4);
     await setBalance(SYNTHETIC.sku2Id, SYNTHETIC.pickLocationAId, 3);
+    await setLot(SYNTHETIC.skuId, SYNTHETIC.pickLocationAId, 'LOT-SPLIT-A', 5);
+    await setLot(SYNTHETIC.skuId, SYNTHETIC.pickLocationBId, 'LOT-SPLIT-B', 6);
+    await setLot(SYNTHETIC.sku2Id, SYNTHETIC.pickLocationAId, 'LOT-PICK-002', 3);
     await request(app.getHttpServer())
       .post(`/fbs-orders/${SYNTHETIC.pickOrderId}/reserve`)
       .send({ commandId: 'cmd-pick-split-reserve', qty: 9 + SYNTHETIC.pickOrderSku2Qty })
@@ -412,6 +421,7 @@ describe('synthetic fbs picking', () => {
 
   it('replays the same confirm command without a second movement or allocation consume', async () => {
     await reservePickOrder();
+    await seedCoveringLotsForReservedOrder();
     const taskId = await currentTaskId();
     const payload = { commandId: 'cmd-pick-replay', picks: fullPicks() };
 
@@ -434,6 +444,7 @@ describe('synthetic fbs picking', () => {
 
   it('returns 409 when the same confirm commandId is reused with different picks', async () => {
     await reservePickOrder();
+    await seedCoveringLotsForReservedOrder();
     const taskId = await currentTaskId();
     const payload = { commandId: 'cmd-pick-replay-mismatch', picks: fullPicks() };
 
@@ -519,6 +530,7 @@ describe('synthetic fbs picking', () => {
 
   it('replays a concurrent identical confirm with the original result and one movement', async () => {
     await reservePickOrder();
+    await seedCoveringLotsForReservedOrder();
     const taskId = await currentTaskId();
     const payload = { commandId: 'cmd-pick-concurrent-same', picks: fullPicks() };
 
@@ -552,6 +564,7 @@ describe('synthetic fbs picking', () => {
 
   it('returns 409 for a concurrent confirm with a different payload and keeps one outcome', async () => {
     await reservePickOrder();
+    await seedCoveringLotsForReservedOrder();
     const taskId = await currentTaskId();
     const commandId = 'cmd-pick-concurrent-mismatch';
     const fullPayload = { commandId, picks: fullPicks() };
@@ -673,6 +686,36 @@ describe('synthetic fbs picking', () => {
     expect(current.body.order.status).toBe('reserved');
     expect(current.body.task.status).toBe('open');
     expect(before.pickReservations.every((row) => row.status === 'active')).toBe(true);
+    expect(before.operations).toHaveLength(0);
+  });
+
+  it('rejects a full pick when source stock exists without lot rows and leaves all snapshots unchanged', async () => {
+    await reservePickOrder();
+    const taskId = await currentTaskId();
+    const before = await snapshot();
+    const beforeLots = await lotSnapshot();
+    expect(beforeLots).toEqual([]);
+    expect(await qtyAt(SYNTHETIC.skuId, SYNTHETIC.pickLocationAId)).toBeGreaterThan(0);
+    expect(await qtyAt(SYNTHETIC.sku2Id, SYNTHETIC.pickLocationAId)).toBeGreaterThan(0);
+
+    const response = await request(app.getHttpServer())
+      .post(`/picks/${taskId}/confirm`)
+      .send({ commandId: 'cmd-pick-no-lots', picks: fullPicks() })
+      .expect(409);
+
+    expect(response.body.error).toBe('insufficient_lot_qty');
+    expect(await snapshot()).toEqual(before);
+    expect(await lotSnapshot()).toEqual(beforeLots);
+    expect(await qtyAt(SYNTHETIC.skuId, SYNTHETIC.pickLocationAId)).toBe(6);
+    expect(await qtyAt(SYNTHETIC.sku2Id, SYNTHETIC.pickLocationAId)).toBe(4);
+    expect(await qtyAt(SYNTHETIC.skuId, SYNTHETIC.packLocationId)).toBe(0);
+    expect(await qtyAt(SYNTHETIC.sku2Id, SYNTHETIC.packLocationId)).toBe(0);
+
+    const current = await request(app.getHttpServer()).get('/picks/current').expect(200);
+    expect(current.body.order.status).toBe('reserved');
+    expect(current.body.task.status).toBe('open');
+    expect(before.pickReservations.every((row) => row.status === 'active')).toBe(true);
+    expect(before.stockReservations.every((row) => row.status === 'active')).toBe(true);
     expect(before.operations).toHaveLength(0);
   });
 });

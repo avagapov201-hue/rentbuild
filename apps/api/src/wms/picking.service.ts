@@ -228,6 +228,7 @@ export class PickingService {
           allocation.locationId,
           SYNTHETIC.packLocationId,
           allocation.qty,
+          sourceQty,
         );
         const operationResult = {
           commandId,
@@ -503,6 +504,7 @@ export class PickingService {
     fromLocationId: string,
     toLocationId: string,
     qty: number,
+    sourceQty: number,
   ): Promise<void> {
     const lots = await client.query<{
       id: string;
@@ -519,6 +521,9 @@ export class PickingService {
       [skuId, fromLocationId],
     );
     if (lots.rows.length === 0) {
+      if (sourceQty > 0) {
+        throw pickLotCoverageMismatch();
+      }
       return;
     }
     const availableQty = lots.rows.reduce((sum, lot) => sum + Number(lot.qty), 0);
