@@ -192,6 +192,35 @@ describe('synthetic fbs picking', () => {
     ];
   }
 
+  function lineAPicks(qty: number = SYNTHETIC.pickOrderSku1Qty) {
+    return [
+      {
+        skuCode: SYNTHETIC.skuCode,
+        locationCode: SYNTHETIC.pickLocationACode,
+        qty,
+      },
+    ];
+  }
+
+  function lineBPicks(qty: number = SYNTHETIC.pickOrderSku2Qty) {
+    return [
+      {
+        skuCode: SYNTHETIC.sku2Code,
+        locationCode: SYNTHETIC.pickLocationACode,
+        qty,
+      },
+    ];
+  }
+
+  async function orderAndTaskState() {
+    const current = await request(app.getHttpServer()).get('/picks/current').expect(200);
+    return {
+      orderStatus: current.body.order.status as string,
+      taskStatus: current.body.task.status as string,
+      pickable: current.body.pickable as boolean,
+    };
+  }
+
   it('picks a reserved two-SKU order into PACK-01 and consumes allocations', async () => {
     await reservePickOrder();
     await seedCoveringLotsForReservedOrder();
@@ -381,8 +410,10 @@ describe('synthetic fbs picking', () => {
 
   it('rejects a short line, keeps the reservation and marks the task as exception', async () => {
     await reservePickOrder();
+    await seedCoveringLotsForReservedOrder();
     const taskId = await currentTaskId();
     const before = await snapshot();
+    const beforeLots = await lotSnapshot();
 
     const response = await request(app.getHttpServer())
       .post(`/picks/${taskId}/confirm`)
@@ -404,19 +435,46 @@ describe('synthetic fbs picking', () => {
       .expect(201);
 
     expect(response.body.status).toBe('exception');
-    expect(response.body.moved).toBe(false);
+    expect(response.body.moved).toBe(true);
     expect(response.body.exceptionCode).toBe('pick_shortage');
 
     const after = await snapshot();
-    expect(after.balances).toEqual(before.balances);
-    expect(after.pickReservations).toEqual(before.pickReservations);
-    expect(after.stockReservations).toEqual(before.stockReservations);
-    expect(after.operations).toEqual(before.operations);
-    expect(after.pickReservations.every((row) => row.status === 'active')).toBe(true);
+    expect(await qtyAt(SYNTHETIC.skuId, SYNTHETIC.pickLocationAId)).toBe(6);
+    expect(await qtyAt(SYNTHETIC.sku2Id, SYNTHETIC.pickLocationAId)).toBe(
+      4 - SYNTHETIC.pickOrderSku2Qty,
+    );
+    expect(await qtyAt(SYNTHETIC.skuId, SYNTHETIC.packLocationId)).toBe(0);
+    expect(await qtyAt(SYNTHETIC.sku2Id, SYNTHETIC.packLocationId)).toBe(SYNTHETIC.pickOrderSku2Qty);
+    expect(after.pickReservations).toEqual([
+      {
+        sku_id: SYNTHETIC.skuId,
+        location_id: SYNTHETIC.pickLocationAId,
+        qty: SYNTHETIC.pickOrderSku1Qty,
+        status: 'active',
+      },
+      {
+        sku_id: SYNTHETIC.sku2Id,
+        location_id: SYNTHETIC.pickLocationAId,
+        qty: SYNTHETIC.pickOrderSku2Qty,
+        status: 'consumed',
+      },
+    ]);
+    expect(after.stockReservations).toEqual([
+      { sku_id: SYNTHETIC.skuId, qty: SYNTHETIC.pickOrderSku1Qty, status: 'active' },
+      { sku_id: SYNTHETIC.sku2Id, qty: SYNTHETIC.pickOrderSku2Qty, status: 'consumed' },
+    ]);
+    expect(after.operations.filter((row) => row.type === 'pick')).toHaveLength(1);
+    expect(before.operations).toHaveLength(0);
+    expect(await lotQtyAt(SYNTHETIC.skuId, SYNTHETIC.pickLocationAId, 'LOT-PICK-001')).toBe(6);
+    expect(await lotQtyAt(SYNTHETIC.sku2Id, SYNTHETIC.packLocationId, 'LOT-PICK-002')).toBe(
+      SYNTHETIC.pickOrderSku2Qty,
+    );
+    expect(beforeLots).toHaveLength(2);
 
     const current = await request(app.getHttpServer()).get('/picks/current').expect(200);
     expect(current.body.order.status).toBe('reserved');
     expect(current.body.task.status).toBe('exception');
+    expect(current.body.order.status).not.toBe('ready_to_pack');
   });
 
   it('replays the same confirm command without a second movement or allocation consume', async () => {
@@ -489,6 +547,7 @@ describe('synthetic fbs picking', () => {
 
   it('returns 409 when a shortage commandId is reused with different picks', async () => {
     await reservePickOrder();
+    await seedCoveringLotsForReservedOrder();
     const taskId = await currentTaskId();
     const shortagePayload = {
       commandId: 'cmd-pick-short-mismatch',
@@ -598,19 +657,35 @@ describe('synthetic fbs picking', () => {
     expect(conflict?.body.error).toBe('command_conflict');
 
     const after = await snapshot();
-    if (winner?.body.moved) {
+    if (winner?.body.status === 'ready_to_pack') {
+      expect(winner.body.moved).toBe(true);
       expect(after.operations.filter((row) => row.type === 'pick')).toHaveLength(2);
       expect(await qtyAt(SYNTHETIC.skuId, SYNTHETIC.packLocationId)).toBe(SYNTHETIC.pickOrderSku1Qty);
       expect(after.pickReservations.every((row) => row.status === 'consumed')).toBe(true);
     } else {
       expect(winner?.body.status).toBe('exception');
-      expect(after.operations.filter((row) => row.type === 'pick')).toHaveLength(0);
+      expect(winner?.body.moved).toBe(true);
+      expect(after.operations.filter((row) => row.type === 'pick')).toHaveLength(1);
       expect(await qtyAt(SYNTHETIC.skuId, SYNTHETIC.packLocationId)).toBe(0);
-      expect(after.pickReservations.every((row) => row.status === 'active')).toBe(true);
+      expect(await qtyAt(SYNTHETIC.sku2Id, SYNTHETIC.packLocationId)).toBe(SYNTHETIC.pickOrderSku2Qty);
+      expect(after.pickReservations).toEqual([
+        {
+          sku_id: SYNTHETIC.skuId,
+          location_id: SYNTHETIC.pickLocationAId,
+          qty: SYNTHETIC.pickOrderSku1Qty,
+          status: 'active',
+        },
+        {
+          sku_id: SYNTHETIC.sku2Id,
+          location_id: SYNTHETIC.pickLocationAId,
+          qty: SYNTHETIC.pickOrderSku2Qty,
+          status: 'consumed',
+        },
+      ]);
     }
 
-    const winnerPayload = winner?.body.moved ? fullPayload : shortPayload;
-    const loserPayload = winner?.body.moved ? shortPayload : fullPayload;
+    const winnerPayload = winner?.body.status === 'ready_to_pack' ? fullPayload : shortPayload;
+    const loserPayload = winner?.body.status === 'ready_to_pack' ? shortPayload : fullPayload;
     const replay = await request(app.getHttpServer())
       .post(`/picks/${taskId}/confirm`)
       .send(winnerPayload)
@@ -717,5 +792,303 @@ describe('synthetic fbs picking', () => {
     expect(before.pickReservations.every((row) => row.status === 'active')).toBe(true);
     expect(before.stockReservations.every((row) => row.status === 'active')).toBe(true);
     expect(before.operations).toHaveLength(0);
+  });
+
+  it('posts a fully confirmed line A into PACK-01 once and consumes only its allocation', async () => {
+    await reservePickOrder();
+    await seedCoveringLotsForReservedOrder();
+    const taskId = await currentTaskId();
+    const before = await snapshot();
+    const beforeLots = await lotSnapshot();
+
+    const confirmed = await request(app.getHttpServer())
+      .post(`/picks/${taskId}/confirm`)
+      .send({ commandId: 'cmd-pick-line-a', picks: lineAPicks() })
+      .expect(201);
+
+    expect(confirmed.body.status).toBe('reserved');
+    expect(confirmed.body.moved).toBe(true);
+    expect(confirmed.body.replayed).toBe(false);
+
+    const after = await snapshot();
+    expect(await qtyAt(SYNTHETIC.skuId, SYNTHETIC.pickLocationAId)).toBe(
+      6 - SYNTHETIC.pickOrderSku1Qty,
+    );
+    expect(await qtyAt(SYNTHETIC.skuId, SYNTHETIC.packLocationId)).toBe(SYNTHETIC.pickOrderSku1Qty);
+    expect(await qtyAt(SYNTHETIC.sku2Id, SYNTHETIC.pickLocationAId)).toBe(4);
+    expect(await qtyAt(SYNTHETIC.sku2Id, SYNTHETIC.packLocationId)).toBe(0);
+    expect(await lotQtyAt(SYNTHETIC.skuId, SYNTHETIC.pickLocationAId, 'LOT-PICK-001')).toBe(
+      6 - SYNTHETIC.pickOrderSku1Qty,
+    );
+    expect(await lotQtyAt(SYNTHETIC.skuId, SYNTHETIC.packLocationId, 'LOT-PICK-001')).toBe(
+      SYNTHETIC.pickOrderSku1Qty,
+    );
+    expect(await lotQtyAt(SYNTHETIC.sku2Id, SYNTHETIC.pickLocationAId, 'LOT-PICK-002')).toBe(4);
+    expect(await lotQtyAt(SYNTHETIC.sku2Id, SYNTHETIC.packLocationId, 'LOT-PICK-002')).toBe(0);
+    expect(after.operations.filter((row) => row.type === 'pick')).toHaveLength(1);
+    expect(after.pickReservations).toEqual([
+      {
+        sku_id: SYNTHETIC.skuId,
+        location_id: SYNTHETIC.pickLocationAId,
+        qty: SYNTHETIC.pickOrderSku1Qty,
+        status: 'consumed',
+      },
+      {
+        sku_id: SYNTHETIC.sku2Id,
+        location_id: SYNTHETIC.pickLocationAId,
+        qty: SYNTHETIC.pickOrderSku2Qty,
+        status: 'active',
+      },
+    ]);
+    expect(after.stockReservations).toEqual([
+      { sku_id: SYNTHETIC.skuId, qty: SYNTHETIC.pickOrderSku1Qty, status: 'consumed' },
+      { sku_id: SYNTHETIC.sku2Id, qty: SYNTHETIC.pickOrderSku2Qty, status: 'active' },
+    ]);
+    expect(before.operations).toHaveLength(0);
+    expect(beforeLots).toHaveLength(2);
+
+    const state = await orderAndTaskState();
+    expect(state.orderStatus).toBe('reserved');
+    expect(state.taskStatus).toBe('open');
+    expect(state.pickable).toBe(true);
+    expect(state.orderStatus).not.toBe('ready_to_pack');
+  });
+
+  it('keeps posted line A when line B is short and does not mark the order ready_to_pack', async () => {
+    await reservePickOrder();
+    await seedCoveringLotsForReservedOrder();
+    const taskId = await currentTaskId();
+
+    await request(app.getHttpServer())
+      .post(`/picks/${taskId}/confirm`)
+      .send({ commandId: 'cmd-pick-line-a-then-b-short', picks: lineAPicks() })
+      .expect(201);
+    const afterA = await snapshot();
+    const afterALots = await lotSnapshot();
+    const packA = await qtyAt(SYNTHETIC.skuId, SYNTHETIC.packLocationId);
+
+    const shortage = await request(app.getHttpServer())
+      .post(`/picks/${taskId}/confirm`)
+      .send({
+        commandId: 'cmd-pick-line-b-short',
+        picks: lineBPicks(SYNTHETIC.pickOrderSku2Qty - 1),
+      })
+      .expect(201);
+
+    expect(shortage.body.status).toBe('exception');
+    expect(shortage.body.moved).toBe(false);
+    expect(shortage.body.exceptionCode).toBe('pick_shortage');
+
+    const afterB = await snapshot();
+    expect(afterB.balances).toEqual(afterA.balances);
+    expect(afterB.pickReservations).toEqual(afterA.pickReservations);
+    expect(afterB.stockReservations).toEqual(afterA.stockReservations);
+    expect(afterB.operations).toEqual(afterA.operations);
+    expect(await lotSnapshot()).toEqual(afterALots);
+    expect(packA).toBe(SYNTHETIC.pickOrderSku1Qty);
+    expect(await qtyAt(SYNTHETIC.sku2Id, SYNTHETIC.packLocationId)).toBe(0);
+    expect(afterB.pickReservations.find((row) => row.sku_id === SYNTHETIC.sku2Id)?.status).toBe(
+      'active',
+    );
+    expect(afterB.stockReservations.find((row) => row.sku_id === SYNTHETIC.sku2Id)?.status).toBe(
+      'active',
+    );
+
+    const state = await orderAndTaskState();
+    expect(state.taskStatus).toBe('exception');
+    expect(state.orderStatus).toBe('reserved');
+    expect(state.orderStatus).not.toBe('ready_to_pack');
+
+    const packAttempt = await request(app.getHttpServer()).post('/pack').send({});
+    const shipAttempt = await request(app.getHttpServer()).post('/shipping').send({});
+    expect(packAttempt.status).toBe(404);
+    expect(shipAttempt.status).toBe(404);
+  });
+
+  it('does not post a short line B when no previous line was moved', async () => {
+    await reservePickOrder();
+    await seedCoveringLotsForReservedOrder();
+    const taskId = await currentTaskId();
+    const before = await snapshot();
+    const beforeLots = await lotSnapshot();
+
+    const shortage = await request(app.getHttpServer())
+      .post(`/picks/${taskId}/confirm`)
+      .send({
+        commandId: 'cmd-pick-line-b-short-only',
+        picks: lineBPicks(SYNTHETIC.pickOrderSku2Qty - 1),
+      })
+      .expect(201);
+
+    expect(shortage.body.status).toBe('exception');
+    expect(shortage.body.moved).toBe(false);
+
+    const after = await snapshot();
+    expect(after.balances).toEqual(before.balances);
+    expect(after.pickReservations).toEqual(before.pickReservations);
+    expect(after.stockReservations).toEqual(before.stockReservations);
+    expect(after.operations).toEqual(before.operations);
+    expect(await lotSnapshot()).toEqual(beforeLots);
+    expect(await qtyAt(SYNTHETIC.sku2Id, SYNTHETIC.packLocationId)).toBe(0);
+    expect(after.pickReservations.every((row) => row.status === 'active')).toBe(true);
+
+    const state = await orderAndTaskState();
+    expect(state.taskStatus).toBe('exception');
+    expect(state.orderStatus).toBe('reserved');
+    expect(state.orderStatus).not.toBe('ready_to_pack');
+  });
+
+  it('replays successful line and shortage commands without duplicating records', async () => {
+    await reservePickOrder();
+    await seedCoveringLotsForReservedOrder();
+    const taskId = await currentTaskId();
+    const lineAPayload = { commandId: 'cmd-pick-line-a-replay', picks: lineAPicks() };
+
+    const firstA = await request(app.getHttpServer())
+      .post(`/picks/${taskId}/confirm`)
+      .send(lineAPayload)
+      .expect(201);
+    const afterA = await snapshot();
+    const replayA = await request(app.getHttpServer())
+      .post(`/picks/${taskId}/confirm`)
+      .send(lineAPayload)
+      .expect(201);
+
+    expect(firstA.body.replayed).toBe(false);
+    expect(replayA.body.replayed).toBe(true);
+    expect(await snapshot()).toEqual(afterA);
+    expect(afterA.operations.filter((row) => row.type === 'pick')).toHaveLength(1);
+
+    const shortagePayload = {
+      commandId: 'cmd-pick-line-b-short-replay',
+      picks: lineBPicks(SYNTHETIC.pickOrderSku2Qty - 1),
+    };
+    const firstShortage = await request(app.getHttpServer())
+      .post(`/picks/${taskId}/confirm`)
+      .send(shortagePayload)
+      .expect(201);
+    const afterShortage = await snapshot();
+    const replayShortage = await request(app.getHttpServer())
+      .post(`/picks/${taskId}/confirm`)
+      .send(shortagePayload)
+      .expect(201);
+
+    expect(firstShortage.body.status).toBe('exception');
+    expect(replayShortage.body.replayed).toBe(true);
+    expect(replayShortage.body.status).toBe('exception');
+    expect(await snapshot()).toEqual(afterShortage);
+
+    const mismatch = await request(app.getHttpServer())
+      .post(`/picks/${taskId}/confirm`)
+      .send({ commandId: shortagePayload.commandId, picks: lineBPicks() })
+      .expect(409);
+    expect(mismatch.body.error).toBe('command_conflict');
+    expect(await snapshot()).toEqual(afterShortage);
+  });
+
+  it('rolls back a failed line B movement and keeps previously posted line A', async () => {
+    await reservePickOrder();
+    await seedCoveringLotsForReservedOrder();
+    const taskId = await currentTaskId();
+
+    await request(app.getHttpServer())
+      .post(`/picks/${taskId}/confirm`)
+      .send({ commandId: 'cmd-pick-line-a-before-fail', picks: lineAPicks() })
+      .expect(201);
+    const afterA = await snapshot();
+    const afterALots = await lotSnapshot();
+
+    await db.query(`
+      CREATE OR REPLACE FUNCTION rentbuild_test_fail_pick_sku2() RETURNS trigger AS $$
+      BEGIN
+        IF NEW.type = 'pick' AND NEW.sku_id = '${SYNTHETIC.sku2Id}' THEN
+          RAISE EXCEPTION 'rentbuild_test_fail_pick_sku2';
+        END IF;
+        RETURN NEW;
+      END;
+      $$ LANGUAGE plpgsql
+    `);
+    await db.query(`
+      CREATE TRIGGER rentbuild_test_fail_pick_sku2
+      BEFORE INSERT ON operations
+      FOR EACH ROW
+      EXECUTE PROCEDURE rentbuild_test_fail_pick_sku2()
+    `);
+
+    try {
+      const failed = await request(app.getHttpServer())
+        .post(`/picks/${taskId}/confirm`)
+        .send({ commandId: 'cmd-pick-line-b-fail', picks: lineBPicks() });
+      expect(failed.status).toBeGreaterThanOrEqual(500);
+
+      const afterFail = await snapshot();
+      expect(afterFail.balances).toEqual(afterA.balances);
+      expect(afterFail.pickReservations).toEqual(afterA.pickReservations);
+      expect(afterFail.stockReservations).toEqual(afterA.stockReservations);
+      expect(afterFail.operations).toEqual(afterA.operations);
+      expect(await lotSnapshot()).toEqual(afterALots);
+
+      const stored = await db.query(`SELECT 1 FROM picking_commands WHERE command_id = $1`, [
+        'cmd-pick-line-b-fail',
+      ]);
+      expect(stored.rowCount).toBe(0);
+    } finally {
+      await db.query(`DROP TRIGGER IF EXISTS rentbuild_test_fail_pick_sku2 ON operations`);
+      await db.query(`DROP FUNCTION IF EXISTS rentbuild_test_fail_pick_sku2()`);
+    }
+
+    const retried = await request(app.getHttpServer())
+      .post(`/picks/${taskId}/confirm`)
+      .send({ commandId: 'cmd-pick-line-b-fail', picks: lineBPicks() })
+      .expect(201);
+    expect(retried.body.status).toBe('ready_to_pack');
+    expect(retried.body.moved).toBe(true);
+    expect(await qtyAt(SYNTHETIC.skuId, SYNTHETIC.packLocationId)).toBe(SYNTHETIC.pickOrderSku1Qty);
+    expect(await qtyAt(SYNTHETIC.sku2Id, SYNTHETIC.packLocationId)).toBe(SYNTHETIC.pickOrderSku2Qty);
+    const afterRetry = await snapshot();
+    expect(afterRetry.operations.filter((row) => row.type === 'pick')).toHaveLength(2);
+    expect(afterRetry.pickReservations.every((row) => row.status === 'consumed')).toBe(true);
+
+    const current = await request(app.getHttpServer()).get('/picks/current').expect(200);
+    expect(current.body.order.status).toBe('ready_to_pack');
+    expect(current.body.pickable).toBe(false);
+    const completed = await db.query<{ status: string }>(
+      `SELECT status FROM picking_tasks WHERE id = $1`,
+      [taskId],
+    );
+    expect(completed.rows[0]?.status).toBe('completed');
+  });
+
+  it('keeps the existing ready_to_pack transition when every line is fully posted', async () => {
+    await reservePickOrder();
+    await seedCoveringLotsForReservedOrder();
+    const taskId = await currentTaskId();
+
+    const first = await request(app.getHttpServer())
+      .post(`/picks/${taskId}/confirm`)
+      .send({ commandId: 'cmd-pick-line-a-all', picks: lineAPicks() })
+      .expect(201);
+    expect(first.body.status).toBe('reserved');
+
+    const second = await request(app.getHttpServer())
+      .post(`/picks/${taskId}/confirm`)
+      .send({ commandId: 'cmd-pick-line-b-all', picks: lineBPicks() })
+      .expect(201);
+    expect(second.body.status).toBe('ready_to_pack');
+    expect(second.body.moved).toBe(true);
+
+    const current = await request(app.getHttpServer()).get('/picks/current').expect(200);
+    expect(current.body.order.status).toBe('ready_to_pack');
+    expect(current.body.pickable).toBe(false);
+    const completed = await db.query<{ status: string }>(
+      `SELECT status FROM picking_tasks WHERE id = $1`,
+      [taskId],
+    );
+    expect(completed.rows[0]?.status).toBe('completed');
+
+    const packAttempt = await request(app.getHttpServer()).post('/pack').send({});
+    const shipAttempt = await request(app.getHttpServer()).post('/ship').send({});
+    expect(packAttempt.status).toBe(404);
+    expect(shipAttempt.status).toBe(404);
   });
 });

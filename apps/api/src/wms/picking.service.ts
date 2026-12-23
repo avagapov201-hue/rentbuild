@@ -182,7 +182,17 @@ export class PickingService {
       if (!decision.ok && decision.kind === 'overpick') {
         throw pickOverQty();
       }
-      if (!decision.ok && decision.kind === 'shortage') {
+      if (!decision.ok) {
+        throw pickNotReady('Подтверждение отбора отклонено.');
+      }
+
+      const completeSkuCodes = new Set(decision.completeSkuCodes);
+      const hasShortage = decision.shortageSkuCodes.length > 0;
+      const allocationsToPost = allocations.filter((allocation) =>
+        completeSkuCodes.has(allocation.skuCode),
+      );
+
+      if (allocationsToPost.length === 0 && hasShortage) {
         const result = {
           commandId,
           type: 'confirm' as const,
@@ -205,66 +215,63 @@ export class PickingService {
         return result;
       }
 
-      const movements: Array<{
-        skuCode: string;
-        fromLocationCode: string;
-        toLocationCode: string;
-        qty: number;
-      }> = [];
-      for (const [index, allocation] of allocations.entries()) {
-        const sourceQty = await this.lockStock(client, allocation.skuId, allocation.locationId);
-        if (sourceQty < allocation.qty) {
-          throw new WmsError(
-            HttpStatus.CONFLICT,
-            'insufficient_stock',
-            'Недостаточно остатка в назначенной ячейке отбора. Учёт не изменён.',
-          );
-        }
-        await this.addStock(client, allocation.skuId, allocation.locationId, -allocation.qty);
-        await this.addStock(client, allocation.skuId, SYNTHETIC.packLocationId, allocation.qty);
-        await this.moveLots(
-          client,
-          allocation.skuId,
-          allocation.locationId,
-          SYNTHETIC.packLocationId,
-          allocation.qty,
-          sourceQty,
-        );
-        const operationResult = {
+      const movements = await this.postCompleteLines(client, {
+        commandId,
+        taskId: task.id,
+        orderId: order.id,
+        allocations: allocationsToPost,
+      });
+
+      const remainingAllocations = await this.loadActiveAllocations(client, order.id);
+      if (remainingAllocations.length === 0 && !hasShortage) {
+        await client.query(`UPDATE fbs_orders SET status = 'ready_to_pack' WHERE id = $1`, [order.id]);
+        const result = {
           commandId,
-          type: 'pick' as const,
+          type: 'confirm' as const,
           taskId: task.id,
           orderId: order.id,
-          skuCode: allocation.skuCode,
-          qty: allocation.qty,
-          fromLocationCode: allocation.locationCode,
-          toLocationCode: SYNTHETIC.packLocationCode,
+          orderCode: order.code,
+          status: 'ready_to_pack',
+          packLocationCode: SYNTHETIC.packLocationCode,
+          movements,
+          moved: true,
+          replayed: false,
         };
-        await this.insertPickOperation(client, {
-          commandId: `${commandId}#${index + 1}`,
-          skuId: allocation.skuId,
-          qty: allocation.qty,
-          fromLocationId: allocation.locationId,
-          toLocationId: SYNTHETIC.packLocationId,
-          result: operationResult,
-        });
-        movements.push({
-          skuCode: allocation.skuCode,
-          fromLocationCode: allocation.locationCode,
-          toLocationCode: SYNTHETIC.packLocationCode,
-          qty: allocation.qty,
-        });
+        await client.query(
+          `UPDATE picking_tasks
+           SET status = 'completed', exception_code = NULL, exception_message = NULL, result = $2::jsonb, updated_at = now()
+           WHERE id = $1`,
+          [task.id, JSON.stringify(result)],
+        );
+        await this.insertCommand(client, commandId, task.id, 'confirm', fingerprint, result);
+        return result;
       }
 
-      await client.query(
-        `UPDATE pick_reservations SET status = 'consumed' WHERE order_id = $1 AND status = 'active'`,
-        [order.id],
-      );
-      await client.query(
-        `UPDATE stock_reservations SET status = 'consumed' WHERE order_id = $1 AND status = 'active'`,
-        [order.id],
-      );
-      await client.query(`UPDATE fbs_orders SET status = 'ready_to_pack' WHERE id = $1`, [order.id]);
+      if (hasShortage) {
+        const result = {
+          commandId,
+          type: 'confirm' as const,
+          taskId: task.id,
+          orderId: order.id,
+          orderCode: order.code,
+          status: 'exception',
+          exceptionCode: 'pick_shortage',
+          exceptionMessage:
+            'Недобор: строка отклонена целиком, резерв сохранён, задание переведено в исключение.',
+          packLocationCode: SYNTHETIC.packLocationCode,
+          movements,
+          moved: movements.length > 0,
+          replayed: false,
+        };
+        await client.query(
+          `UPDATE picking_tasks
+           SET status = 'exception', exception_code = $2, exception_message = $3, result = $4::jsonb, updated_at = now()
+           WHERE id = $1`,
+          [task.id, result.exceptionCode, result.exceptionMessage, JSON.stringify(result)],
+        );
+        await this.insertCommand(client, commandId, task.id, 'confirm', fingerprint, result);
+        return result;
+      }
 
       const result = {
         commandId,
@@ -272,21 +279,109 @@ export class PickingService {
         taskId: task.id,
         orderId: order.id,
         orderCode: order.code,
-        status: 'ready_to_pack',
+        status: 'reserved',
         packLocationCode: SYNTHETIC.packLocationCode,
         movements,
-        moved: true,
+        moved: movements.length > 0,
         replayed: false,
       };
       await client.query(
         `UPDATE picking_tasks
-         SET status = 'completed', exception_code = NULL, exception_message = NULL, result = $2::jsonb, updated_at = now()
+         SET status = 'open', exception_code = NULL, exception_message = NULL, result = $2::jsonb, updated_at = now()
          WHERE id = $1`,
         [task.id, JSON.stringify(result)],
       );
       await this.insertCommand(client, commandId, task.id, 'confirm', fingerprint, result);
       return result;
     });
+  }
+
+  private async postCompleteLines(
+    client: PoolClient,
+    input: {
+      commandId: string;
+      taskId: string;
+      orderId: string;
+      allocations: PickAllocation[];
+    },
+  ): Promise<
+    Array<{
+      skuCode: string;
+      fromLocationCode: string;
+      toLocationCode: string;
+      qty: number;
+    }>
+  > {
+    const movements: Array<{
+      skuCode: string;
+      fromLocationCode: string;
+      toLocationCode: string;
+      qty: number;
+    }> = [];
+    const postedSkuIds = new Set<string>();
+
+    for (const [index, allocation] of input.allocations.entries()) {
+      const sourceQty = await this.lockStock(client, allocation.skuId, allocation.locationId);
+      if (sourceQty < allocation.qty) {
+        throw new WmsError(
+          HttpStatus.CONFLICT,
+          'insufficient_stock',
+          'Недостаточно остатка в назначенной ячейке отбора. Учёт не изменён.',
+        );
+      }
+      await this.addStock(client, allocation.skuId, allocation.locationId, -allocation.qty);
+      await this.addStock(client, allocation.skuId, SYNTHETIC.packLocationId, allocation.qty);
+      await this.moveLots(
+        client,
+        allocation.skuId,
+        allocation.locationId,
+        SYNTHETIC.packLocationId,
+        allocation.qty,
+        sourceQty,
+      );
+      const operationResult = {
+        commandId: input.commandId,
+        type: 'pick' as const,
+        taskId: input.taskId,
+        orderId: input.orderId,
+        skuCode: allocation.skuCode,
+        qty: allocation.qty,
+        fromLocationCode: allocation.locationCode,
+        toLocationCode: SYNTHETIC.packLocationCode,
+      };
+      await this.insertPickOperation(client, {
+        commandId: `${input.commandId}#${index + 1}`,
+        skuId: allocation.skuId,
+        qty: allocation.qty,
+        fromLocationId: allocation.locationId,
+        toLocationId: SYNTHETIC.packLocationId,
+        result: operationResult,
+      });
+      movements.push({
+        skuCode: allocation.skuCode,
+        fromLocationCode: allocation.locationCode,
+        toLocationCode: SYNTHETIC.packLocationCode,
+        qty: allocation.qty,
+      });
+      postedSkuIds.add(allocation.skuId);
+    }
+
+    for (const skuId of postedSkuIds) {
+      await client.query(
+        `UPDATE pick_reservations
+         SET status = 'consumed'
+         WHERE order_id = $1 AND sku_id = $2 AND status = 'active'`,
+        [input.orderId, skuId],
+      );
+      await client.query(
+        `UPDATE stock_reservations
+         SET status = 'consumed'
+         WHERE order_id = $1 AND sku_id = $2 AND status = 'active'`,
+        [input.orderId, skuId],
+      );
+    }
+
+    return movements;
   }
 
   private parsePicks(value: unknown): SubmittedPick[] {

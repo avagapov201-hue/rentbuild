@@ -13,8 +13,8 @@ export type SubmittedPick = {
 };
 
 export type PickConfirmDecision =
-  | { ok: true }
-  | { ok: false; kind: 'sku' | 'cell' | 'overpick' | 'shortage' };
+  | { ok: true; completeSkuCodes: string[]; shortageSkuCodes: string[] }
+  | { ok: false; kind: 'sku' | 'cell' | 'overpick' };
 
 export type PickCommandFingerprintInput =
   | { action: 'create' }
@@ -55,16 +55,26 @@ export function evaluatePickConfirm(
     }
   }
 
-  for (const allocation of allocations) {
-    const match = submitted.find(
-      (pick) => pick.skuCode === allocation.skuCode && pick.locationCode === allocation.locationCode,
-    );
-    if (!match || match.qty < allocation.qty) {
-      return { ok: false, kind: 'shortage' };
+  const submittedSkuCodes = [...new Set(submitted.map((pick) => pick.skuCode))].sort();
+  const completeSkuCodes: string[] = [];
+  const shortageSkuCodes: string[] = [];
+
+  for (const skuCode of submittedSkuCodes) {
+    const lineAllocations = allocations.filter((allocation) => allocation.skuCode === skuCode);
+    const lineComplete = lineAllocations.every((allocation) => {
+      const match = submitted.find(
+        (pick) => pick.skuCode === allocation.skuCode && pick.locationCode === allocation.locationCode,
+      );
+      return Boolean(match && match.qty === allocation.qty);
+    });
+    if (lineComplete) {
+      completeSkuCodes.push(skuCode);
+    } else {
+      shortageSkuCodes.push(skuCode);
     }
   }
 
-  return { ok: true };
+  return { ok: true, completeSkuCodes, shortageSkuCodes };
 }
 
 export function canonicalizePickCommand(input: PickCommandFingerprintInput): string {

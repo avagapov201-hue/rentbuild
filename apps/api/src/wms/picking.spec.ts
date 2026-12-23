@@ -32,7 +32,24 @@ describe('evaluatePickConfirm', () => {
         { skuCode: 'SKU-TEST-001', locationCode: 'LOC-PICK-B', qty: 4 },
         { skuCode: 'SKU-TEST-002', locationCode: 'LOC-PICK-A', qty: 2 },
       ]),
-    ).toEqual({ ok: true });
+    ).toEqual({
+      ok: true,
+      completeSkuCodes: ['SKU-TEST-001', 'SKU-TEST-002'],
+      shortageSkuCodes: [],
+    });
+  });
+
+  it('accepts a fully confirmed order line without requiring the other lines', () => {
+    expect(
+      evaluatePickConfirm(allocations, [
+        { skuCode: 'SKU-TEST-001', locationCode: 'LOC-PICK-A', qty: 5 },
+        { skuCode: 'SKU-TEST-001', locationCode: 'LOC-PICK-B', qty: 4 },
+      ]),
+    ).toEqual({
+      ok: true,
+      completeSkuCodes: ['SKU-TEST-001'],
+      shortageSkuCodes: [],
+    });
   });
 
   it('rejects a foreign SKU', () => {
@@ -61,14 +78,30 @@ describe('evaluatePickConfirm', () => {
     ).toEqual({ ok: false, kind: 'overpick' });
   });
 
-  it('treats a short or missing allocation as a whole-line shortage', () => {
+  it('marks only the short submitted line and keeps a fully confirmed sibling line complete', () => {
     expect(
       evaluatePickConfirm(allocations, [
         { skuCode: 'SKU-TEST-001', locationCode: 'LOC-PICK-A', qty: 5 },
         { skuCode: 'SKU-TEST-001', locationCode: 'LOC-PICK-B', qty: 3 },
         { skuCode: 'SKU-TEST-002', locationCode: 'LOC-PICK-A', qty: 2 },
       ]),
-    ).toEqual({ ok: false, kind: 'shortage' });
+    ).toEqual({
+      ok: true,
+      completeSkuCodes: ['SKU-TEST-002'],
+      shortageSkuCodes: ['SKU-TEST-001'],
+    });
+  });
+
+  it('treats a missing allocation of a submitted line as that line shortage', () => {
+    expect(
+      evaluatePickConfirm(allocations, [
+        { skuCode: 'SKU-TEST-001', locationCode: 'LOC-PICK-A', qty: 5 },
+      ]),
+    ).toEqual({
+      ok: true,
+      completeSkuCodes: [],
+      shortageSkuCodes: ['SKU-TEST-001'],
+    });
   });
 });
 
