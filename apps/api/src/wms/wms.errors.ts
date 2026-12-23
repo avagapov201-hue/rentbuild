@@ -85,3 +85,11 @@ export function replenishmentHistoricalLocked(): WmsError {
     'Проведённое движение нельзя удалить или отменить. Исправление выполняется отдельным обратным движением.',
   );
 }
+
+export function replenishmentReverseBlockedByReservation(): WmsError {
+  return new WmsError(
+    HttpStatus.CONFLICT,
+    'replenishment_reverse_reserved',
+    'Обратное движение отклонено: активный резерв целевой ячейки превысил бы остаток. Снимите или переместите резерв. Учёт не изменён.',
+  );
+}

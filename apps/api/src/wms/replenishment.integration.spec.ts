@@ -117,6 +117,122 @@ describe('pick cell replenishment', () => {
     );
   }
 
+  async function snapshotAccounting(): Promise<{
+    balances: Array<{ location_id: string; qty: number }>;
+    lots: Array<{ location_id: string; lot_code: string; quality: string; qty: number }>;
+    reservations: Array<{
+      id: string;
+      order_id: string;
+      location_id: string;
+      qty: number;
+      status: string;
+    }>;
+    movements: Array<{ id: string; command_id: string; type: string; qty: number }>;
+  }> {
+    const balances = await db.query<{ location_id: string; qty: number }>(
+      `SELECT location_id, qty FROM stock_balances WHERE sku_id = $1 ORDER BY location_id`,
+      [SYNTHETIC.skuId],
+    );
+    const lots = await db.query<{
+      location_id: string;
+      lot_code: string;
+      quality: string;
+      qty: number;
+    }>(
+      `SELECT location_id, lot_code, quality, qty
+       FROM stock_lots WHERE sku_id = $1
+       ORDER BY location_id, lot_code, quality`,
+      [SYNTHETIC.skuId],
+    );
+    const reservations = await db.query<{
+      id: string;
+      order_id: string;
+      location_id: string;
+      qty: number;
+      status: string;
+    }>(
+      `SELECT id, order_id, location_id, qty, status
+       FROM pick_reservations WHERE sku_id = $1
+       ORDER BY id`,
+      [SYNTHETIC.skuId],
+    );
+    const movements = await db.query<{ id: string; command_id: string; type: string; qty: number }>(
+      `SELECT id, command_id, type, qty
+       FROM operations
+       WHERE type IN ('replenish', 'replenish_reverse')
+       ORDER BY created_at ASC, id ASC`,
+    );
+    return {
+      balances: balances.rows.map((row) => ({ location_id: row.location_id, qty: Number(row.qty) })),
+      lots: lots.rows.map((row) => ({
+        location_id: row.location_id,
+        lot_code: row.lot_code,
+        quality: row.quality,
+        qty: Number(row.qty),
+      })),
+      reservations: reservations.rows.map((row) => ({
+        id: row.id,
+        order_id: row.order_id,
+        location_id: row.location_id,
+        qty: Number(row.qty),
+        status: row.status,
+      })),
+      movements: movements.rows.map((row) => ({
+        id: row.id,
+        command_id: row.command_id,
+        type: row.type,
+        qty: Number(row.qty),
+      })),
+    };
+  }
+
+  async function seedPostedPickTen(commandPrefix: string): Promise<{ taskId: string; reverseQty: number }> {
+    await setRule('below_min');
+    await setBalance(SYNTHETIC.pickLocationAId, 2);
+    await setBalance(SYNTHETIC.storageLocationId, 8);
+    await setLot(SYNTHETIC.storageLocationId, 'LOT-REV', 8);
+
+    const created = await request(app.getHttpServer())
+      .post('/replenishments')
+      .send({ commandId: `${commandPrefix}-create` })
+      .expect(201);
+    expect(created.body.qty).toBe(8);
+    expect(created.body.targetLocationCode).toBe(SYNTHETIC.pickLocationACode);
+
+    const confirmed = await request(app.getHttpServer())
+      .post(`/replenishments/${created.body.taskId}/confirm`)
+      .send({ commandId: `${commandPrefix}-confirm` })
+      .expect(201);
+    expect(confirmed.body.status).toBe('completed');
+    expect(await qtyAt(SYNTHETIC.pickLocationAId)).toBe(10);
+    expect(await qtyAt(SYNTHETIC.storageLocationId)).toBe(0);
+    return { taskId: created.body.taskId, reverseQty: 8 };
+  }
+
+  async function insertActivePickReservation(qty: number, locationId = SYNTHETIC.pickLocationAId): Promise<string> {
+    const id = randomUUID();
+    await db.query(
+      `INSERT INTO pick_reservations (id, order_id, sku_id, location_id, qty, status)
+       VALUES ($1, $2, $3, $4, $5, 'active')`,
+      [id, SYNTHETIC.fbsOrderId, SYNTHETIC.skuId, locationId, qty],
+    );
+    return id;
+  }
+
+  async function waitForBlockedLock(): Promise<void> {
+    const started = Date.now();
+    while (Date.now() - started < 5000) {
+      const waiting = await db.query<{ count: string }>(
+        `SELECT COUNT(*)::text AS count FROM pg_locks WHERE NOT granted`,
+      );
+      if (Number(waiting.rows[0]?.count ?? 0) > 0) {
+        return;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    throw new Error('reverse did not wait on the stock lock');
+  }
+
   it('creates a below-min task from free pick remainder plus open assignments', async () => {
     await seedBelowMinSuccess();
 
@@ -426,6 +542,144 @@ describe('pick cell replenishment', () => {
       'replenish',
       'replenish_reverse',
     ]);
+  });
+
+  it('rejects a full reverse that would leave the pick cell below an active reservation', async () => {
+    const posted = await seedPostedPickTen('cmd-reserve-guard');
+    await insertActivePickReservation(9);
+    const before = await snapshotAccounting();
+    expect(before.balances.find((row) => row.location_id === SYNTHETIC.pickLocationAId)?.qty).toBe(10);
+    expect(before.reservations).toEqual([
+      expect.objectContaining({
+        order_id: SYNTHETIC.fbsOrderId,
+        location_id: SYNTHETIC.pickLocationAId,
+        qty: 9,
+        status: 'active',
+      }),
+    ]);
+    expect(before.movements).toHaveLength(1);
+
+    const reversed = await request(app.getHttpServer())
+      .post(`/replenishments/${posted.taskId}/reverse`)
+      .send({ commandId: 'cmd-reserve-guard-reverse' })
+      .expect(409);
+    expect(reversed.body.error).toBe('replenishment_reverse_reserved');
+    expect(posted.reverseQty).toBe(8);
+
+    const after = await snapshotAccounting();
+    expect(after).toEqual(before);
+    expect(await qtyAt(SYNTHETIC.pickLocationAId)).toBe(10);
+    expect(await movementCount()).toBe(1);
+  });
+
+  it('allows a full reverse after the active reservation is released or moved', async () => {
+    const released = await seedPostedPickTen('cmd-reserve-release');
+    const reservationId = await insertActivePickReservation(9);
+    await request(app.getHttpServer())
+      .post(`/replenishments/${released.taskId}/reverse`)
+      .send({ commandId: 'cmd-reserve-release-blocked' })
+      .expect(409);
+
+    await db.query(`DELETE FROM pick_reservations WHERE id = $1`, [reservationId]);
+
+    const reversed = await request(app.getHttpServer())
+      .post(`/replenishments/${released.taskId}/reverse`)
+      .send({ commandId: 'cmd-reserve-release-ok' })
+      .expect(201);
+    expect(reversed.body.type).toBe('replenish_reverse');
+    expect(reversed.body.qty).toBe(8);
+    expect(await qtyAt(SYNTHETIC.pickLocationAId)).toBe(2);
+    expect(await qtyAt(SYNTHETIC.storageLocationId)).toBe(8);
+    expect(await movementCount()).toBe(2);
+
+    await db.resetSyntheticState();
+    const moved = await seedPostedPickTen('cmd-reserve-move');
+    const movedReservationId = await insertActivePickReservation(9);
+    await request(app.getHttpServer())
+      .post(`/replenishments/${moved.taskId}/reverse`)
+      .send({ commandId: 'cmd-reserve-move-blocked' })
+      .expect(409);
+
+    await db.query(`UPDATE pick_reservations SET location_id = $2 WHERE id = $1`, [
+      movedReservationId,
+      SYNTHETIC.pickLocationBId,
+    ]);
+
+    const movedReverse = await request(app.getHttpServer())
+      .post(`/replenishments/${moved.taskId}/reverse`)
+      .send({ commandId: 'cmd-reserve-move-ok' })
+      .expect(201);
+    expect(movedReverse.body.type).toBe('replenish_reverse');
+    expect(await qtyAt(SYNTHETIC.pickLocationAId)).toBe(2);
+    expect(await qtyAt(SYNTHETIC.storageLocationId)).toBe(8);
+    const remaining = await db.query<{ location_id: string; qty: number; status: string }>(
+      `SELECT location_id, qty, status FROM pick_reservations WHERE id = $1`,
+      [movedReservationId],
+    );
+    expect(remaining.rows[0]).toEqual(
+      expect.objectContaining({
+        location_id: SYNTHETIC.pickLocationBId,
+        qty: 9,
+        status: 'active',
+      }),
+    );
+  });
+
+  it('serializes a concurrent reservation change with reverse using the stock row lock', async () => {
+    const posted = await seedPostedPickTen('cmd-reserve-race');
+    const before = await snapshotAccounting();
+    const client = await db.getPool().connect();
+    try {
+      await client.query('BEGIN');
+      await client.query(`SELECT id FROM skus WHERE id = $1 FOR UPDATE`, [SYNTHETIC.skuId]);
+      await client.query(
+        `SELECT qty FROM stock_balances WHERE sku_id = $1 AND location_id = $2 FOR UPDATE`,
+        [SYNTHETIC.skuId, SYNTHETIC.pickLocationAId],
+      );
+
+      let reverseSettled = false;
+      const reversePromise = request(app.getHttpServer())
+        .post(`/replenishments/${posted.taskId}/reverse`)
+        .send({ commandId: 'cmd-reserve-race-reverse' })
+        .then((response) => {
+          reverseSettled = true;
+          return response;
+        });
+
+      await waitForBlockedLock();
+      expect(reverseSettled).toBe(false);
+
+      await client.query(
+        `INSERT INTO pick_reservations (id, order_id, sku_id, location_id, qty, status)
+         VALUES ($1, $2, $3, $4, 9, 'active')`,
+        [randomUUID(), SYNTHETIC.fbsOrderId, SYNTHETIC.skuId, SYNTHETIC.pickLocationAId],
+      );
+      await client.query('COMMIT');
+
+      const reversed = await reversePromise;
+      expect(reversed.status).toBe(409);
+      expect(reversed.body.error).toBe('replenishment_reverse_reserved');
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally {
+      client.release();
+    }
+
+    const after = await snapshotAccounting();
+    expect(after.balances).toEqual(before.balances);
+    expect(after.lots).toEqual(before.lots);
+    expect(after.movements).toEqual(before.movements);
+    expect(after.reservations).toEqual([
+      expect.objectContaining({
+        order_id: SYNTHETIC.fbsOrderId,
+        location_id: SYNTHETIC.pickLocationAId,
+        qty: 9,
+        status: 'active',
+      }),
+    ]);
+    expect(await qtyAt(SYNTHETIC.pickLocationAId)).toBe(10);
+    expect(await movementCount()).toBe(1);
   });
 
   it('returns the original confirm result after a lost response and does not move stock twice', async () => {

@@ -29,6 +29,7 @@ import {
   invalidCommand,
   replenishmentHistoricalLocked,
   replenishmentNotNeeded,
+  replenishmentReverseBlockedByReservation,
   replenishmentRuleInvalid,
   replenishmentTaskConflict,
   WmsError,
@@ -357,6 +358,13 @@ export class ReplenishmentService {
       }
 
       const qty = Number(task.qty);
+      await this.assertReverseKeepsActiveReservations(
+        client,
+        task.sku_id,
+        task.target_location_id!,
+        task.source_location_id!,
+        qty,
+      );
       await this.moveStock(client, task.sku_id, task.target_location_id!, task.source_location_id!, qty);
 
       const source = await this.loadLocation(client, task.source_location_id!);
@@ -819,6 +827,30 @@ export class ReplenishmentService {
           [skuId],
         );
     return Number(result.rows[0]?.qty ?? 0);
+  }
+
+  private async assertReverseKeepsActiveReservations(
+    client: PoolClient,
+    skuId: string,
+    targetLocationId: string,
+    sourceLocationId: string,
+    reverseQty: number,
+  ): Promise<void> {
+    await client.query(`SELECT id FROM skus WHERE id = $1 FOR UPDATE`, [skuId]);
+    await this.lockStock(client, skuId, targetLocationId);
+    await this.lockStock(client, skuId, sourceLocationId);
+    await client.query(
+      `SELECT id FROM pick_reservations
+       WHERE sku_id = $1 AND location_id = $2 AND status = 'active'
+       FOR UPDATE`,
+      [skuId, targetLocationId],
+    );
+    const targetQty = await this.locationQty(client, skuId, targetLocationId);
+    const reservedQty = await this.pickReservedQty(client, skuId, targetLocationId, null);
+    const qtyAfterReverse = targetQty - reverseQty;
+    if (qtyAfterReverse < reservedQty) {
+      throw replenishmentReverseBlockedByReservation();
+    }
   }
 
   private async pickReservedQty(
