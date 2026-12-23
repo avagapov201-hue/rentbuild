@@ -54,7 +54,7 @@ type OperationRow = {
 type OrderRow = {
   id: string;
   code: string;
-  status: 'open' | 'reserved';
+  status: 'open' | 'reserved' | 'ready_to_pack';
   line_id: string;
   sku_id: string;
   sku_code: string;
@@ -222,6 +222,7 @@ export class WmsService {
         return replay;
       }
       await this.assertCommandNotUsedByReplenishment(client, commandId);
+      await this.assertCommandNotUsedByPicking(client, commandId);
 
       const shipment = await this.lockShipment(client, shipmentId);
       if (!shipment) {
@@ -294,6 +295,7 @@ export class WmsService {
         return replay;
       }
       await this.assertCommandNotUsedByReplenishment(client, commandId);
+      await this.assertCommandNotUsedByPicking(client, commandId);
 
       const shipment = await this.lockShipment(client, shipmentId);
       if (!shipment) {
@@ -401,11 +403,17 @@ export class WmsService {
         throw commandConflict();
       }
       await this.assertCommandNotUsedByReplenishment(client, commandId);
+      await this.assertCommandNotUsedByPicking(client, commandId);
 
-      const order = await this.lockOrder(client, orderId);
-      if (!order) {
+      const lines = await this.lockOrderLines(client, orderId);
+      if (lines.length === 0) {
         throw new WmsError(HttpStatus.NOT_FOUND, 'order_not_found', 'Заказ не найден');
       }
+      if (lines.length > 1) {
+        return this.reserveMultiLine(client, commandId, qty, lines);
+      }
+
+      const order = lines[0];
       await this.lockSkuAndPickState(client, order.sku_id);
       if (order.status !== 'open') {
         throw orderAlreadyReserved();
@@ -673,6 +681,17 @@ export class WmsService {
     client: PoolClient,
     expected: { commandId: string; orderId: string; qty: number },
   ): Promise<Record<string, unknown> | null> {
+    const reserved = await client.query<{ order_id: string; result: Record<string, unknown> }>(
+      `SELECT order_id, result FROM reserve_commands WHERE command_id = $1`,
+      [expected.commandId],
+    );
+    if (reserved.rows[0]) {
+      const storedQty = Number((reserved.rows[0].result as { qty?: number }).qty);
+      if (reserved.rows[0].order_id !== expected.orderId || storedQty !== expected.qty) {
+        throw commandConflict();
+      }
+      return { ...reserved.rows[0].result, replayed: true };
+    }
     const existing = await this.findReservation(client, expected.commandId);
     if (!existing) {
       return null;
@@ -681,6 +700,121 @@ export class WmsService {
       throw commandConflict();
     }
     return { ...existing.result, replayed: true };
+  }
+
+  private async lockOrderLines(client: PoolClient, orderId: string): Promise<OrderRow[]> {
+    await client.query(`SELECT id FROM fbs_orders WHERE id = $1 FOR UPDATE`, [orderId]);
+    const result = await client.query<OrderRow>(
+      `SELECT o.id, o.code, o.status, l.id AS line_id, l.sku_id, sku.code AS sku_code, sku.name AS sku_name,
+              l.requested_qty, l.reserved_qty,
+              w.code AS warehouse_code, w.name AS warehouse_name,
+              c.code AS client_code, c.name AS client_name
+       FROM fbs_orders o
+       JOIN fbs_order_lines l ON l.order_id = o.id
+       JOIN skus sku ON sku.id = l.sku_id
+       JOIN warehouses w ON w.id = o.warehouse_id
+       JOIN clients c ON c.id = o.client_id
+       WHERE o.id = $1
+       ORDER BY sku.code`,
+      [orderId],
+    );
+    return result.rows;
+  }
+
+  private async reserveMultiLine(
+    client: PoolClient,
+    commandId: string,
+    qty: number,
+    lines: OrderRow[],
+  ): Promise<Record<string, unknown>> {
+    const header = lines[0];
+    if (header.status !== 'open') {
+      throw orderAlreadyReserved();
+    }
+    const requestedTotal = lines.reduce((sum, line) => sum + Number(line.requested_qty), 0);
+    if (qty !== requestedTotal) {
+      throw reserveQtyMismatch();
+    }
+
+    const skuIds = [...new Set(lines.map((line) => line.sku_id))].sort();
+    for (const skuId of skuIds) {
+      await this.lockSkuAndPickState(client, skuId);
+    }
+
+    const lineResults: Array<Record<string, unknown>> = [];
+    for (const [index, line] of lines.entries()) {
+      const availability = await this.loadSkuAvailability(client, line.sku_id);
+      if (
+        availability.placedQty <= 0 &&
+        (availability.receivingQty > 0 || availability.holdQty > 0 || availability.storageQty > 0)
+      ) {
+        throw stockNotReservable();
+      }
+      const allocations = allocatePickReservation(Number(line.requested_qty), availability.pickCells);
+      if (!allocations) {
+        throw insufficientAvailable();
+      }
+      await client.query(`UPDATE fbs_order_lines SET reserved_qty = $2 WHERE id = $1`, [
+        line.line_id,
+        Number(line.requested_qty),
+      ]);
+      const lineCommandId = `${commandId}#${index + 1}`;
+      const lineResult = {
+        commandId: lineCommandId,
+        skuCode: line.sku_code,
+        qty: Number(line.requested_qty),
+        allocations: allocations.map((allocation) => ({
+          locationCode: allocation.locationCode,
+          qty: allocation.qty,
+        })),
+      };
+      await this.insertReservation(client, {
+        commandId: lineCommandId,
+        orderId: line.id,
+        orderLineId: line.line_id,
+        skuId: line.sku_id,
+        qty: Number(line.requested_qty),
+        result: lineResult,
+      });
+      await this.insertPickAllocations(client, {
+        orderId: line.id,
+        skuId: line.sku_id,
+        allocations,
+      });
+      lineResults.push(lineResult);
+    }
+
+    await client.query(`UPDATE fbs_orders SET status = 'reserved' WHERE id = $1`, [header.id]);
+    const result = {
+      commandId,
+      type: 'reserve' as const,
+      orderId: header.id,
+      orderCode: header.code,
+      qty,
+      reservedQty: qty,
+      lines: lineResults,
+      status: 'reserved',
+      replayed: false,
+    };
+    await client.query(
+      `INSERT INTO reserve_commands (command_id, order_id, result) VALUES ($1, $2, $3::jsonb)`,
+      [commandId, header.id, JSON.stringify(result)],
+    );
+    return result;
+  }
+
+  private async assertCommandNotUsedByPicking(client: PoolClient, commandId: string): Promise<void> {
+    const used = await client.query(
+      `SELECT 1 FROM picking_commands WHERE command_id = $1
+       UNION ALL
+       SELECT 1 FROM picking_tasks WHERE command_id = $1
+       UNION ALL
+       SELECT 1 FROM reserve_commands WHERE command_id = $1`,
+      [commandId],
+    );
+    if (used.rowCount) {
+      throw commandConflict();
+    }
   }
 
   private async loadActivePickReservedByLocation(

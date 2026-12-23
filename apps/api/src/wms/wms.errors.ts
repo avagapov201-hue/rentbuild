@@ -101,3 +101,35 @@ export function replenishmentConfirmBlockedByLegacyReservation(): WmsError {
     'Проведение пополнения отклонено: остаток хранения стал бы меньше активного legacy-резерва. Учёт не изменён.',
   );
 }
+
+export function pickSkuMismatch(): WmsError {
+  return new WmsError(
+    HttpStatus.CONFLICT,
+    'pick_sku_mismatch',
+    'SKU не совпадает с активной allocation заказа. Отбор отклонён, учёт не изменён.',
+  );
+}
+
+export function pickCellMismatch(): WmsError {
+  return new WmsError(
+    HttpStatus.CONFLICT,
+    'pick_cell_mismatch',
+    'Ячейка не назначена активной allocation этого заказа. Отбор отклонён, учёт не изменён.',
+  );
+}
+
+export function pickOverQty(): WmsError {
+  return new WmsError(
+    HttpStatus.CONFLICT,
+    'pick_over_qty',
+    'Количество превышает allocation ячейки. Over-pick отклонён, учёт не изменён.',
+  );
+}
+
+export function pickNotReady(message: string): WmsError {
+  return new WmsError(HttpStatus.CONFLICT, 'pick_not_ready', message);
+}
+
+export function pickTaskConflict(message: string): WmsError {
+  return new WmsError(HttpStatus.CONFLICT, 'pick_task_conflict', message);
+}

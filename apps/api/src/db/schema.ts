@@ -34,7 +34,7 @@ CREATE TABLE IF NOT EXISTS locations (
   warehouse_id uuid NOT NULL REFERENCES warehouses(id),
   code text NOT NULL UNIQUE,
   name text NOT NULL,
-  kind text NOT NULL CHECK (kind IN ('receiving', 'storage', 'hold', 'pick', 'quarantine')),
+  kind text NOT NULL CHECK (kind IN ('receiving', 'storage', 'hold', 'pick', 'quarantine', 'pack')),
   zone text,
   proximity integer NOT NULL DEFAULT 100,
   capacity integer NOT NULL DEFAULT 0 CHECK (capacity >= 0),
@@ -64,7 +64,7 @@ CREATE TABLE IF NOT EXISTS stock_balances (
 CREATE TABLE IF NOT EXISTS operations (
   id uuid PRIMARY KEY,
   command_id text NOT NULL UNIQUE,
-  type text NOT NULL CHECK (type IN ('receive', 'putaway', 'replenish', 'replenish_reverse')),
+  type text NOT NULL CHECK (type IN ('receive', 'putaway', 'replenish', 'replenish_reverse', 'pick')),
   shipment_id uuid REFERENCES inbound_shipments(id),
   sku_id uuid NOT NULL REFERENCES skus(id),
   qty integer NOT NULL CHECK (qty > 0),
@@ -82,7 +82,7 @@ CREATE TABLE IF NOT EXISTS fbs_orders (
   warehouse_id uuid NOT NULL REFERENCES warehouses(id),
   client_id uuid NOT NULL REFERENCES clients(id),
   code text NOT NULL UNIQUE,
-  status text NOT NULL CHECK (status IN ('open', 'reserved')),
+  status text NOT NULL CHECK (status IN ('open', 'reserved', 'ready_to_pack')),
   created_at timestamptz NOT NULL DEFAULT now()
 );
 
@@ -103,7 +103,7 @@ CREATE TABLE IF NOT EXISTS stock_reservations (
   sku_id uuid NOT NULL REFERENCES skus(id),
   qty integer NOT NULL CHECK (qty > 0),
   operator_id uuid NOT NULL REFERENCES operators(id),
-  status text NOT NULL CHECK (status IN ('active')),
+  status text NOT NULL CHECK (status IN ('active', 'consumed')),
   result jsonb NOT NULL,
   created_at timestamptz NOT NULL DEFAULT now()
 );
@@ -159,7 +159,7 @@ CREATE TABLE IF NOT EXISTS pick_reservations (
   sku_id uuid NOT NULL REFERENCES skus(id),
   location_id uuid NOT NULL REFERENCES locations(id),
   qty integer NOT NULL CHECK (qty > 0),
-  status text NOT NULL CHECK (status IN ('active')),
+  status text NOT NULL CHECK (status IN ('active', 'consumed')),
   UNIQUE (order_id, sku_id, location_id)
 );
 
@@ -184,6 +184,37 @@ CREATE TABLE IF NOT EXISTS replenishment_commands (
   command_id text PRIMARY KEY,
   task_id uuid NOT NULL REFERENCES replenishment_tasks(id),
   action text NOT NULL CHECK (action IN ('create', 'confirm', 'cancel', 'reverse')),
+  result jsonb NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS reserve_commands (
+  command_id text PRIMARY KEY,
+  order_id uuid NOT NULL REFERENCES fbs_orders(id),
+  result jsonb NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS picking_tasks (
+  id uuid PRIMARY KEY,
+  command_id text NOT NULL UNIQUE,
+  order_id uuid NOT NULL REFERENCES fbs_orders(id),
+  status text NOT NULL CHECK (status IN ('open', 'exception', 'completed')),
+  exception_code text,
+  exception_message text,
+  result jsonb NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS picking_one_open_order
+  ON picking_tasks (order_id)
+  WHERE status IN ('open', 'exception');
+
+CREATE TABLE IF NOT EXISTS picking_commands (
+  command_id text PRIMARY KEY,
+  task_id uuid NOT NULL REFERENCES picking_tasks(id),
+  action text NOT NULL CHECK (action IN ('create', 'confirm')),
   result jsonb NOT NULL,
   created_at timestamptz NOT NULL DEFAULT now()
 );

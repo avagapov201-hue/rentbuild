@@ -76,7 +76,7 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy {
     await this.query(
       `ALTER TABLE locations
        ADD CONSTRAINT locations_kind_check
-       CHECK (kind IN ('receiving', 'storage', 'hold', 'pick', 'quarantine'))`,
+       CHECK (kind IN ('receiving', 'storage', 'hold', 'pick', 'quarantine', 'pack'))`,
     );
     await this.query(`ALTER TABLE locations ADD COLUMN IF NOT EXISTS zone text`);
     await this.query(
@@ -93,7 +93,7 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy {
     await this.query(
       `ALTER TABLE operations
        ADD CONSTRAINT operations_type_check
-       CHECK (type IN ('receive', 'putaway', 'replenish', 'replenish_reverse'))`,
+       CHECK (type IN ('receive', 'putaway', 'replenish', 'replenish_reverse', 'pick'))`,
     );
     await this.query(
       `ALTER TABLE operations ADD COLUMN IF NOT EXISTS replenishment_task_id uuid`,
@@ -120,6 +120,32 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy {
       `INSERT INTO schema_migrations (id) VALUES ($1) ON CONFLICT (id) DO NOTHING`,
       ['003_pick_cell_replenishment'],
     );
+    await this.query(`ALTER TABLE fbs_orders DROP CONSTRAINT IF EXISTS fbs_orders_status_check`);
+    await this.query(
+      `ALTER TABLE fbs_orders
+       ADD CONSTRAINT fbs_orders_status_check
+       CHECK (status IN ('open', 'reserved', 'ready_to_pack'))`,
+    );
+    await this.query(
+      `ALTER TABLE stock_reservations DROP CONSTRAINT IF EXISTS stock_reservations_status_check`,
+    );
+    await this.query(
+      `ALTER TABLE stock_reservations
+       ADD CONSTRAINT stock_reservations_status_check
+       CHECK (status IN ('active', 'consumed'))`,
+    );
+    await this.query(
+      `ALTER TABLE pick_reservations DROP CONSTRAINT IF EXISTS pick_reservations_status_check`,
+    );
+    await this.query(
+      `ALTER TABLE pick_reservations
+       ADD CONSTRAINT pick_reservations_status_check
+       CHECK (status IN ('active', 'consumed'))`,
+    );
+    await this.query(
+      `INSERT INTO schema_migrations (id) VALUES ($1) ON CONFLICT (id) DO NOTHING`,
+      ['004_fbs_picking'],
+    );
   }
 
   async seed(): Promise<void> {
@@ -144,6 +170,11 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy {
       [SYNTHETIC.skuId, SYNTHETIC.clientId, SYNTHETIC.skuCode, SYNTHETIC.skuName],
     );
     await this.query(
+      `INSERT INTO skus (id, client_id, code, name) VALUES ($1, $2, $3, $4)
+       ON CONFLICT (id) DO NOTHING`,
+      [SYNTHETIC.sku2Id, SYNTHETIC.clientId, SYNTHETIC.sku2Code, SYNTHETIC.sku2Name],
+    );
+    await this.query(
       `INSERT INTO locations (
          id, warehouse_id, code, name, kind, zone, proximity, capacity, active
        ) VALUES
@@ -153,7 +184,9 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy {
         ($11, $2, $12, $13, 'pick', 'PK', 5, 20, true),
         ($14, $2, $15, $16, 'pick', 'PK', 6, 20, true),
         ($17, $2, $18, $19, 'storage', 'ST', 8, 0, true),
-        ($20, $2, $21, $22, 'quarantine', 'QH', 85, 0, true)
+        ($20, $2, $21, $22, 'quarantine', 'QH', 85, 0, true),
+        ($23, $2, $24, $25, 'pick', 'PK', 7, 20, true),
+        ($26, $2, $27, $28, 'pack', 'PK', 1, 0, true)
        ON CONFLICT (id) DO NOTHING`,
       [
         SYNTHETIC.receivingLocationId,
@@ -178,6 +211,12 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy {
         SYNTHETIC.quarantineLocationId,
         SYNTHETIC.quarantineLocationCode,
         SYNTHETIC.quarantineLocationName,
+        SYNTHETIC.pickLocationCId,
+        SYNTHETIC.pickLocationCCode,
+        SYNTHETIC.pickLocationCName,
+        SYNTHETIC.packLocationId,
+        SYNTHETIC.packLocationCode,
+        SYNTHETIC.packLocationName,
       ],
     );
     await this.query(
@@ -238,11 +277,41 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy {
       [SYNTHETIC.skuId, SYNTHETIC.replenishmentMinQty, SYNTHETIC.replenishmentTargetQty],
     );
     await this.query(
+      `INSERT INTO fbs_orders (id, warehouse_id, client_id, code, status)
+       VALUES ($1, $2, $3, $4, 'open')
+       ON CONFLICT (id) DO NOTHING`,
+      [SYNTHETIC.pickOrderId, SYNTHETIC.warehouseId, SYNTHETIC.clientId, SYNTHETIC.pickOrderCode],
+    );
+    await this.query(
+      `INSERT INTO fbs_order_lines (id, order_id, sku_id, requested_qty, reserved_qty)
+       VALUES ($1, $2, $3, $4, 0), ($5, $2, $6, $7, 0)
+       ON CONFLICT (id) DO NOTHING`,
+      [
+        SYNTHETIC.pickOrderLine1Id,
+        SYNTHETIC.pickOrderId,
+        SYNTHETIC.skuId,
+        SYNTHETIC.pickOrderSku1Qty,
+        SYNTHETIC.pickOrderLine2Id,
+        SYNTHETIC.sku2Id,
+        SYNTHETIC.pickOrderSku2Qty,
+      ],
+    );
+    await this.query(
       `INSERT INTO sku_pick_priorities (sku_id, location_id, priority) VALUES
         ($1, $2, 1),
-        ($1, $3, 2)
+        ($1, $3, 2),
+        ($1, $4, 3),
+        ($5, $2, 1),
+        ($5, $3, 2),
+        ($5, $4, 3)
        ON CONFLICT (sku_id, location_id) DO NOTHING`,
-      [SYNTHETIC.skuId, SYNTHETIC.pickLocationAId, SYNTHETIC.pickLocationBId],
+      [
+        SYNTHETIC.skuId,
+        SYNTHETIC.pickLocationAId,
+        SYNTHETIC.pickLocationBId,
+        SYNTHETIC.pickLocationCId,
+        SYNTHETIC.sku2Id,
+      ],
     );
     await this.query(
       `INSERT INTO sku_source_priorities (sku_id, location_id, priority) VALUES
@@ -254,19 +323,29 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy {
     await this.query(
       `INSERT INTO sku_pick_compat (sku_id, location_id) VALUES
         ($1, $2),
-        ($1, $3)
+        ($1, $3),
+        ($1, $4),
+        ($5, $2),
+        ($5, $3),
+        ($5, $4)
        ON CONFLICT (sku_id, location_id) DO NOTHING`,
-      [SYNTHETIC.skuId, SYNTHETIC.pickLocationAId, SYNTHETIC.pickLocationBId],
+      [
+        SYNTHETIC.skuId,
+        SYNTHETIC.pickLocationAId,
+        SYNTHETIC.pickLocationBId,
+        SYNTHETIC.pickLocationCId,
+        SYNTHETIC.sku2Id,
+      ],
     );
   }
 
   async resetSyntheticState(): Promise<void> {
     assertDisposableTestDatabaseUrl(this.connectionString ?? process.env.DATABASE_URL);
     await this.query(
-      `TRUNCATE replenishment_commands, replenishment_tasks, pick_reservations, stock_lots,
-                sku_pick_compat, sku_pick_priorities, sku_source_priorities, sku_replenishment_rules,
-                stock_reservations, fbs_order_lines, fbs_orders, operations, stock_balances,
-                inbound_shipments, locations, skus, operators, clients, warehouses
+      `TRUNCATE picking_commands, picking_tasks, reserve_commands, replenishment_commands, replenishment_tasks,
+                pick_reservations, stock_lots, sku_pick_compat, sku_pick_priorities, sku_source_priorities,
+                sku_replenishment_rules, stock_reservations, fbs_order_lines, fbs_orders, operations,
+                stock_balances, inbound_shipments, locations, skus, operators, clients, warehouses
        RESTART IDENTITY CASCADE`,
     );
     await this.seed();

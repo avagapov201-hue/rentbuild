@@ -21,6 +21,7 @@ describe('reservation availability', () => {
     expect(isReservableLocationKind('receiving')).toBe(false);
     expect(isReservableLocationKind('hold')).toBe(false);
     expect(isReservableLocationKind('quarantine')).toBe(false);
+    expect(isReservableLocationKind('pack')).toBe(false);
   });
 
   it('splits a full line across pick cells in the given priority order', () => {

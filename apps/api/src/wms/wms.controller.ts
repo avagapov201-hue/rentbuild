@@ -1,4 +1,5 @@
 import { Body, Controller, Get, Param, Post } from '@nestjs/common';
+import { PickingService } from './picking.service';
 import { ReplenishmentService } from './replenishment.service';
 import { WmsService } from './wms.service';
 
@@ -7,6 +8,7 @@ export class WmsController {
   constructor(
     private readonly wms: WmsService,
     private readonly replenishment: ReplenishmentService,
+    private readonly picking: PickingService,
   ) {}
 
   @Get('inbound-shipments/current')
@@ -87,5 +89,23 @@ export class WmsController {
     @Body() body: { commandId?: unknown },
   ) {
     return this.replenishment.reverse(id, body ?? {});
+  }
+
+  @Get('picks/current')
+  getCurrentPick() {
+    return this.picking.getCurrent();
+  }
+
+  @Post('picks')
+  createPick(@Body() body: { commandId?: unknown }) {
+    return this.picking.create(body ?? {});
+  }
+
+  @Post('picks/:id/confirm')
+  confirmPick(
+    @Param('id') id: string,
+    @Body() body: { commandId?: unknown; picks?: unknown },
+  ) {
+    return this.picking.confirm(id, body ?? {});
   }
 }

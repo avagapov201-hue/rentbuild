@@ -60,6 +60,27 @@ type OperationsResponse = {
   }>;
 };
 
+type PickCurrentResponse = {
+  packLocation: { code: string; name: string };
+  pickable: boolean;
+  order: {
+    id: string;
+    code: string;
+    status: string;
+    lines: Array<{
+      sku: { code: string; name: string };
+      requestedQty: number;
+      reservedQty: number;
+      allocations: Array<{ locationCode: string; qty: number }>;
+    }>;
+  };
+  task: {
+    id: string;
+    status: string;
+    exceptionMessage: string | null;
+  } | null;
+};
+
 type ReplenishmentResponse = {
   sku: { code: string; name: string };
   rule: {
@@ -95,6 +116,10 @@ export default function App() {
   const [stock, setStock] = useState<StockResponse['items']>([]);
   const [operations, setOperations] = useState<OperationsResponse['items']>([]);
   const [replenishment, setReplenishment] = useState<ReplenishmentResponse | null>(null);
+  const [pickData, setPickData] = useState<PickCurrentResponse | null>(null);
+  const [pickInputs, setPickInputs] = useState<
+    Array<{ skuCode: string; locationCode: string; qty: string }>
+  >([]);
   const [actualQty, setActualQty] = useState('');
   const [reserveResult, setReserveResult] = useState('');
   const [message, setMessage] = useState('');
@@ -102,18 +127,30 @@ export default function App() {
   const [busy, setBusy] = useState(false);
 
   async function refresh() {
-    const [shipment, order, stockBody, operationsBody, replenishmentBody] = await Promise.all([
-      readJson<ShipmentResponse>(await fetch(`${apiBase}/inbound-shipments/current`)),
-      readJson<OrderResponse>(await fetch(`${apiBase}/fbs-orders/current`)),
-      readJson<StockResponse>(await fetch(`${apiBase}/stock`)),
-      readJson<OperationsResponse>(await fetch(`${apiBase}/operations`)),
-      readJson<ReplenishmentResponse>(await fetch(`${apiBase}/replenishments/current`)),
-    ]);
+    const [shipment, order, stockBody, operationsBody, replenishmentBody, pickBody] =
+      await Promise.all([
+        readJson<ShipmentResponse>(await fetch(`${apiBase}/inbound-shipments/current`)),
+        readJson<OrderResponse>(await fetch(`${apiBase}/fbs-orders/current`)),
+        readJson<StockResponse>(await fetch(`${apiBase}/stock`)),
+        readJson<OperationsResponse>(await fetch(`${apiBase}/operations`)),
+        readJson<ReplenishmentResponse>(await fetch(`${apiBase}/replenishments/current`)),
+        readJson<PickCurrentResponse>(await fetch(`${apiBase}/picks/current`)),
+      ]);
     setData(shipment);
     setOrderData(order);
     setStock(stockBody.items);
     setOperations(operationsBody.items);
     setReplenishment(replenishmentBody);
+    setPickData(pickBody);
+    setPickInputs(
+      pickBody.order.lines.flatMap((line) =>
+        line.allocations.map((allocation) => ({
+          skuCode: line.sku.code,
+          locationCode: allocation.locationCode,
+          qty: String(allocation.qty),
+        })),
+      ),
+    );
   }
 
   useEffect(() => {
@@ -209,6 +246,72 @@ export default function App() {
     } catch (err: unknown) {
       setReserveResult('');
       setError(err instanceof Error ? err.message : 'Резерв отклонён');
+      await refresh().catch(() => undefined);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function onReservePickOrder() {
+    if (!pickData) {
+      return;
+    }
+    setBusy(true);
+    setError('');
+    setMessage('');
+    try {
+      const qty = pickData.order.lines.reduce((sum, line) => sum + line.requestedQty, 0);
+      await readJson(
+        await fetch(`${apiBase}/fbs-orders/${pickData.order.id}/reserve`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ commandId: createCommandId(), qty }),
+        }),
+      );
+      setMessage('Заказ отбора зарезервирован');
+      await refresh();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Резерв заказа отбора отклонён');
+      await refresh().catch(() => undefined);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function onConfirmPick() {
+    if (!pickData?.task) {
+      return;
+    }
+    setBusy(true);
+    setError('');
+    setMessage('');
+    try {
+      const result = await readJson<{
+        status: string;
+        moved: boolean;
+        exceptionMessage?: string | null;
+      }>(
+        await fetch(`${apiBase}/picks/${pickData.task.id}/confirm`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            commandId: createCommandId(),
+            picks: pickInputs.map((item) => ({
+              skuCode: item.skuCode,
+              locationCode: item.locationCode,
+              qty: Number(item.qty),
+            })),
+          }),
+        }),
+      );
+      setMessage(
+        result.moved
+          ? `Полный отбор проведён в ${pickData.packLocation.code}`
+          : result.exceptionMessage ?? 'Отбор отклонён',
+      );
+      await refresh();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Подтверждение отбора отклонено');
       await refresh().catch(() => undefined);
     } finally {
       setBusy(false);
@@ -371,6 +474,99 @@ export default function App() {
           </>
         ) : (
           <p>Загрузка заказа…</p>
+        )}
+      </section>
+
+      <section>
+        <h2>Отбор FBS-заказа</h2>
+        {pickData ? (
+          <>
+            <p>
+              Заказ {pickData.order.code}. Статус: {pickData.order.status}. Packing:{' '}
+              {pickData.packLocation.code}.
+            </p>
+            {pickData.order.lines.map((line) => (
+              <p key={line.sku.code}>
+                SKU {line.sku.code}: запрошено {line.requestedQty} шт., резерв {line.reservedQty} шт.
+                {line.allocations.length > 0
+                  ? ` Ячейки: ${line.allocations
+                      .map((allocation) => `${allocation.locationCode} ${allocation.qty}`)
+                      .join(', ')}.`
+                  : ' Активной allocation нет.'}
+              </p>
+            ))}
+            {pickData.order.status === 'open' ? (
+              <button type="button" onClick={onReservePickOrder} disabled={busy}>
+                Зарезервировать заказ отбора
+              </button>
+            ) : null}
+            {pickData.pickable && pickData.task ? (
+              <form
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  void onConfirmPick();
+                }}
+              >
+                {pickInputs.map((item, index) => (
+                  <p key={`${item.skuCode}-${item.locationCode}`}>
+                    <label>
+                      SKU
+                      <input
+                        value={item.skuCode}
+                        onChange={(event) =>
+                          setPickInputs((current) =>
+                            current.map((row, rowIndex) =>
+                              rowIndex === index ? { ...row, skuCode: event.target.value } : row,
+                            ),
+                          )
+                        }
+                      />
+                    </label>{' '}
+                    <label>
+                      Ячейка
+                      <input
+                        value={item.locationCode}
+                        onChange={(event) =>
+                          setPickInputs((current) =>
+                            current.map((row, rowIndex) =>
+                              rowIndex === index
+                                ? { ...row, locationCode: event.target.value }
+                                : row,
+                            ),
+                          )
+                        }
+                      />
+                    </label>{' '}
+                    <label>
+                      Количество
+                      <input
+                        inputMode="numeric"
+                        value={item.qty}
+                        onChange={(event) =>
+                          setPickInputs((current) =>
+                            current.map((row, rowIndex) =>
+                              rowIndex === index ? { ...row, qty: event.target.value } : row,
+                            ),
+                          )
+                        }
+                      />
+                    </label>
+                  </p>
+                ))}
+                <button type="submit" disabled={busy}>
+                  Подтвердить полный отбор
+                </button>
+              </form>
+            ) : null}
+            {pickData.task?.status === 'exception' ? (
+              <p className="error">{pickData.task.exceptionMessage}</p>
+            ) : null}
+            {pickData.order.status === 'ready_to_pack' ? (
+              <p>Заказ готов к упаковке в {pickData.packLocation.code}. Упаковка не запускается.</p>
+            ) : null}
+          </>
+        ) : (
+          <p>Загрузка задания отбора…</p>
         )}
       </section>
 

@@ -1039,11 +1039,21 @@ export class ReplenishmentService {
   }
 
   private async assertCommandFree(client: PoolClient, commandId: string): Promise<void> {
-    const operation = await client.query(`SELECT 1 FROM operations WHERE command_id = $1`, [commandId]);
-    const reservation = await client.query(`SELECT 1 FROM stock_reservations WHERE command_id = $1`, [
-      commandId,
-    ]);
-    if (operation.rowCount || reservation.rowCount) {
+    const operation = await client.query(
+      `SELECT 1 FROM operations WHERE command_id = $1 OR command_id LIKE $2`,
+      [commandId, `${commandId}#%`],
+    );
+    const reservation = await client.query(
+      `SELECT 1 FROM stock_reservations WHERE command_id = $1 OR command_id LIKE $2`,
+      [commandId, `${commandId}#%`],
+    );
+    const picking = await client.query(
+      `SELECT 1 FROM picking_commands WHERE command_id = $1
+       UNION ALL
+       SELECT 1 FROM reserve_commands WHERE command_id = $1`,
+      [commandId],
+    );
+    if (operation.rowCount || reservation.rowCount || picking.rowCount) {
       throw commandConflict();
     }
   }
