@@ -27,6 +27,7 @@ import {
 import {
   commandConflict,
   invalidCommand,
+  replenishmentConfirmBlockedByLegacyReservation,
   replenishmentHistoricalLocked,
   replenishmentNotNeeded,
   replenishmentReverseBlockedByReservation,
@@ -204,6 +205,8 @@ export class ReplenishmentService {
         throw replenishmentTaskConflict('Отменённое задание нельзя провести.');
       }
 
+      await this.lockConfirmReservationState(client, task.sku_id);
+
       const evaluation = await this.evaluateMovement(client, task);
       if (evaluation.exceptionCode) {
         const result = {
@@ -228,6 +231,12 @@ export class ReplenishmentService {
       }
 
       const qty = Number(task.qty);
+      await this.assertConfirmKeepsLegacyStorageReservations(
+        client,
+        task.sku_id,
+        task.source_location_id!,
+        qty,
+      );
       await this.moveStock(client, task.sku_id, task.source_location_id!, task.target_location_id!, qty);
 
       const source = await this.loadLocation(client, task.source_location_id!);
@@ -826,6 +835,88 @@ export class ReplenishmentService {
            WHERE sku_id = $1 AND status IN ('open', 'exception')`,
           [skuId],
         );
+    return Number(result.rows[0]?.qty ?? 0);
+  }
+
+  private async lockConfirmReservationState(client: PoolClient, skuId: string): Promise<void> {
+    await client.query(`SELECT id FROM skus WHERE id = $1 FOR UPDATE`, [skuId]);
+    await client.query(
+      `SELECT b.location_id
+       FROM stock_balances b
+       JOIN locations l ON l.id = b.location_id
+       WHERE b.sku_id = $1 AND l.kind = 'pick'
+       ORDER BY b.location_id
+       FOR UPDATE OF b`,
+      [skuId],
+    );
+    await client.query(
+      `SELECT b.location_id
+       FROM stock_balances b
+       JOIN locations l ON l.id = b.location_id
+       WHERE b.sku_id = $1 AND l.kind = 'storage'
+       ORDER BY b.location_id
+       FOR UPDATE OF b`,
+      [skuId],
+    );
+    await client.query(
+      `SELECT id FROM stock_reservations
+       WHERE sku_id = $1 AND status = 'active'
+       ORDER BY id
+       FOR UPDATE`,
+      [skuId],
+    );
+    await client.query(
+      `SELECT id FROM pick_reservations
+       WHERE sku_id = $1 AND status = 'active'
+       ORDER BY location_id, id
+       FOR UPDATE`,
+      [skuId],
+    );
+  }
+
+  private async assertConfirmKeepsLegacyStorageReservations(
+    client: PoolClient,
+    skuId: string,
+    sourceLocationId: string,
+    confirmQty: number,
+  ): Promise<void> {
+    const source = await this.loadLocation(client, sourceLocationId);
+    if (!source || !isSourceLocationKind(source.kind)) {
+      return;
+    }
+    const storageQty = await this.aggregateStorageQty(client, skuId);
+    const legacyReservedQty = await this.legacyStorageReservedQty(client, skuId);
+    if (storageQty - confirmQty < legacyReservedQty) {
+      throw replenishmentConfirmBlockedByLegacyReservation();
+    }
+  }
+
+  private async aggregateStorageQty(client: PoolClient, skuId: string): Promise<number> {
+    const result = await client.query<{ qty: string | number }>(
+      `SELECT COALESCE(SUM(b.qty), 0) AS qty
+       FROM stock_balances b
+       JOIN locations l ON l.id = b.location_id
+       WHERE b.sku_id = $1 AND l.kind = 'storage'`,
+      [skuId],
+    );
+    return Number(result.rows[0]?.qty ?? 0);
+  }
+
+  private async legacyStorageReservedQty(client: PoolClient, skuId: string): Promise<number> {
+    const result = await client.query<{ qty: string | number }>(
+      `SELECT COALESCE(SUM(sr.qty), 0) AS qty
+       FROM stock_reservations sr
+       WHERE sr.sku_id = $1
+         AND sr.status = 'active'
+         AND NOT EXISTS (
+           SELECT 1
+           FROM pick_reservations pr
+           WHERE pr.order_id = sr.order_id
+             AND pr.sku_id = sr.sku_id
+             AND pr.status = 'active'
+         )`,
+      [skuId],
+    );
     return Number(result.rows[0]?.qty ?? 0);
   }
 

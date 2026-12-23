@@ -93,3 +93,11 @@ export function replenishmentReverseBlockedByReservation(): WmsError {
     'Обратное движение отклонено: активный резерв целевой ячейки превысил бы остаток. Снимите или переместите резерв. Учёт не изменён.',
   );
 }
+
+export function replenishmentConfirmBlockedByLegacyReservation(): WmsError {
+  return new WmsError(
+    HttpStatus.CONFLICT,
+    'replenishment_confirm_legacy_reserved',
+    'Проведение пополнения отклонено: остаток хранения стал бы меньше активного legacy-резерва. Учёт не изменён.',
+  );
+}

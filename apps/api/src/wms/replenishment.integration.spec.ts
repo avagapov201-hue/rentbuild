@@ -250,6 +250,28 @@ describe('pick cell replenishment', () => {
       .expect(201);
   }
 
+  async function insertLegacyStockReservation(qty: number, commandId: string): Promise<void> {
+    await db.query(
+      `INSERT INTO stock_reservations (
+         id, command_id, order_id, order_line_id, sku_id, qty, operator_id, status, result
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, 'active', '{}'::jsonb)`,
+      [
+        randomUUID(),
+        commandId,
+        SYNTHETIC.secondOrderId,
+        SYNTHETIC.secondOrderLineId,
+        SYNTHETIC.skuId,
+        qty,
+        SYNTHETIC.operatorId,
+      ],
+    );
+    await db.query(`UPDATE fbs_orders SET status = 'reserved' WHERE id = $1`, [SYNTHETIC.secondOrderId]);
+    await db.query(`UPDATE fbs_order_lines SET reserved_qty = $2 WHERE id = $1`, [
+      SYNTHETIC.secondOrderLineId,
+      qty,
+    ]);
+  }
+
   async function waitForBlockedLock(minCount = 1): Promise<void> {
     const started = Date.now();
     while (Date.now() - started < 5000) {
@@ -572,6 +594,91 @@ describe('pick cell replenishment', () => {
     expect(journal.body.items.map((item: { type: string }) => item.type)).toEqual([
       'replenish',
       'replenish_reverse',
+    ]);
+  });
+
+  it('rejects confirm when a legacy storage reservation would exceed remaining storage', async () => {
+    await setRule('below_min');
+    await setBalance(SYNTHETIC.pickLocationAId, 2);
+    await setBalance(SYNTHETIC.storageLocationId, 10);
+    await setLot(SYNTHETIC.storageLocationId, 'LOT-LEGACY', 10);
+    await insertLegacyStockReservation(9, 'cmd-legacy-reserve');
+
+    const created = await request(app.getHttpServer())
+      .post('/replenishments')
+      .send({ commandId: 'cmd-legacy-create' })
+      .expect(201);
+    expect(created.body.qty).toBe(8);
+    expect(created.body.sourceLocationCode).toBe(SYNTHETIC.storageLocationCode);
+
+    const before = await snapshotAccounting();
+    expect(before.balances.find((row) => row.location_id === SYNTHETIC.storageLocationId)?.qty).toBe(10);
+    expect(before.stockReservations).toEqual([
+      expect.objectContaining({
+        command_id: 'cmd-legacy-reserve',
+        order_id: SYNTHETIC.secondOrderId,
+        qty: 9,
+        status: 'active',
+      }),
+    ]);
+    expect(before.reservations).toEqual([]);
+    expect(before.movements).toEqual([]);
+
+    const confirmed = await request(app.getHttpServer())
+      .post(`/replenishments/${created.body.taskId}/confirm`)
+      .send({ commandId: 'cmd-legacy-confirm' })
+      .expect(409);
+    expect(confirmed.body.error).toBe('replenishment_confirm_legacy_reserved');
+
+    const after = await snapshotAccounting();
+    expect(after).toEqual(before);
+    expect(await qtyAt(SYNTHETIC.storageLocationId)).toBe(10);
+    expect(await qtyAt(SYNTHETIC.pickLocationAId)).toBe(2);
+    expect(await movementCount()).toBe(0);
+
+    const current = await request(app.getHttpServer()).get('/replenishments/current').expect(200);
+    const task = current.body.tasks.find((item: { id: string }) => item.id === created.body.taskId);
+    expect(task.status).toBe('open');
+  });
+
+  it('does not treat a new pick allocation as a legacy storage reservation on confirm', async () => {
+    await setRule('below_min');
+    await setBalance(SYNTHETIC.pickLocationAId, 2);
+    await setBalance(SYNTHETIC.storageLocationId, 10);
+    await setLot(SYNTHETIC.storageLocationId, 'LOT-NEW-RESERVE', 10);
+    await reserveOrder(2, 'cmd-new-reserve-confirm');
+
+    const created = await request(app.getHttpServer())
+      .post('/replenishments')
+      .send({ commandId: 'cmd-new-reserve-create' })
+      .expect(201);
+    expect(created.body.qty).toBe(10);
+
+    const confirmed = await request(app.getHttpServer())
+      .post(`/replenishments/${created.body.taskId}/confirm`)
+      .send({ commandId: 'cmd-new-reserve-confirm-move' })
+      .expect(201);
+    expect(confirmed.body.status).toBe('completed');
+    expect(confirmed.body.moved).toBe(true);
+    expect(await qtyAt(SYNTHETIC.storageLocationId)).toBe(0);
+    expect(await qtyAt(SYNTHETIC.pickLocationAId)).toBe(12);
+
+    const snapshot = await snapshotAccounting();
+    expect(snapshot.stockReservations).toEqual([
+      expect.objectContaining({
+        command_id: 'cmd-new-reserve-confirm',
+        order_id: SYNTHETIC.fbsOrderId,
+        qty: 2,
+        status: 'active',
+      }),
+    ]);
+    expect(snapshot.reservations).toEqual([
+      expect.objectContaining({
+        order_id: SYNTHETIC.fbsOrderId,
+        location_id: SYNTHETIC.pickLocationAId,
+        qty: 2,
+        status: 'active',
+      }),
     ]);
   });
 
