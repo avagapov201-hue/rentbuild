@@ -16,6 +16,10 @@ export type PickConfirmDecision =
   | { ok: true }
   | { ok: false; kind: 'sku' | 'cell' | 'overpick' | 'shortage' };
 
+export type PickCommandFingerprintInput =
+  | { action: 'create' }
+  | { action: 'confirm'; taskId: string; picks: SubmittedPick[] };
+
 function allocationKey(skuCode: string, locationCode: string): string {
   return `${skuCode}::${locationCode}`;
 }
@@ -61,4 +65,27 @@ export function evaluatePickConfirm(
   }
 
   return { ok: true };
+}
+
+export function canonicalizePickCommand(input: PickCommandFingerprintInput): string {
+  if (input.action === 'create') {
+    return JSON.stringify({ action: 'create' });
+  }
+  const picks = [...input.picks]
+    .map((pick) => ({
+      skuCode: pick.skuCode,
+      locationCode: pick.locationCode,
+      qty: pick.qty,
+    }))
+    .sort(
+      (left, right) =>
+        left.skuCode.localeCompare(right.skuCode) ||
+        left.locationCode.localeCompare(right.locationCode) ||
+        left.qty - right.qty,
+    );
+  return JSON.stringify({
+    action: 'confirm',
+    taskId: input.taskId,
+    picks,
+  });
 }

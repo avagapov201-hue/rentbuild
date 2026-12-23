@@ -1,4 +1,4 @@
-import { evaluatePickConfirm } from './picking';
+import { canonicalizePickCommand, evaluatePickConfirm } from './picking';
 
 const allocations = [
   {
@@ -69,5 +69,47 @@ describe('evaluatePickConfirm', () => {
         { skuCode: 'SKU-TEST-002', locationCode: 'LOC-PICK-A', qty: 2 },
       ]),
     ).toEqual({ ok: false, kind: 'shortage' });
+  });
+});
+
+describe('canonicalizePickCommand', () => {
+  it('treats reordered confirm picks as the same canonical payload', () => {
+    const first = canonicalizePickCommand({
+      action: 'confirm',
+      taskId: 'task-1',
+      picks: [
+        { skuCode: 'SKU-TEST-002', locationCode: 'LOC-PICK-A', qty: 2 },
+        { skuCode: 'SKU-TEST-001', locationCode: 'LOC-PICK-A', qty: 4 },
+      ],
+    });
+    const second = canonicalizePickCommand({
+      action: 'confirm',
+      taskId: 'task-1',
+      picks: [
+        { skuCode: 'SKU-TEST-001', locationCode: 'LOC-PICK-A', qty: 4 },
+        { skuCode: 'SKU-TEST-002', locationCode: 'LOC-PICK-A', qty: 2 },
+      ],
+    });
+    expect(first).toBe(second);
+  });
+
+  it('changes the canonical payload when confirm picks differ', () => {
+    const original = canonicalizePickCommand({
+      action: 'confirm',
+      taskId: 'task-1',
+      picks: [
+        { skuCode: 'SKU-TEST-001', locationCode: 'LOC-PICK-A', qty: 4 },
+        { skuCode: 'SKU-TEST-002', locationCode: 'LOC-PICK-A', qty: 2 },
+      ],
+    });
+    const changed = canonicalizePickCommand({
+      action: 'confirm',
+      taskId: 'task-1',
+      picks: [
+        { skuCode: 'SKU-TEST-001', locationCode: 'LOC-PICK-A', qty: 3 },
+        { skuCode: 'SKU-TEST-002', locationCode: 'LOC-PICK-A', qty: 2 },
+      ],
+    });
+    expect(original).not.toBe(changed);
   });
 });

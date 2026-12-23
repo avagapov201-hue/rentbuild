@@ -146,6 +146,13 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy {
       `INSERT INTO schema_migrations (id) VALUES ($1) ON CONFLICT (id) DO NOTHING`,
       ['004_fbs_picking'],
     );
+    await this.query(
+      `ALTER TABLE picking_commands ADD COLUMN IF NOT EXISTS payload_fingerprint text`,
+    );
+    await this.query(
+      `INSERT INTO schema_migrations (id) VALUES ($1) ON CONFLICT (id) DO NOTHING`,
+      ['005_picking_command_fingerprint'],
+    );
   }
 
   async seed(): Promise<void> {

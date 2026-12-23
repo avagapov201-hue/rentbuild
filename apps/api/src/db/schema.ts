@@ -215,6 +215,7 @@ CREATE TABLE IF NOT EXISTS picking_commands (
   command_id text PRIMARY KEY,
   task_id uuid NOT NULL REFERENCES picking_tasks(id),
   action text NOT NULL CHECK (action IN ('create', 'confirm')),
+  payload_fingerprint text,
   result jsonb NOT NULL,
   created_at timestamptz NOT NULL DEFAULT now()
 );

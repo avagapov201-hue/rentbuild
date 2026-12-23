@@ -1,10 +1,16 @@
 import { HttpStatus, Injectable } from '@nestjs/common';
-import { randomUUID } from 'crypto';
+import { createHash, randomUUID } from 'crypto';
 import { PoolClient } from 'pg';
 import { DatabaseService } from '../db/database.service';
 import { SYNTHETIC } from '../db/ids';
 import { parseCommandId, parsePositiveInt } from './quantity';
-import { evaluatePickConfirm, PickAllocation, SubmittedPick } from './picking';
+import {
+  canonicalizePickCommand,
+  evaluatePickConfirm,
+  PickAllocation,
+  PickCommandFingerprintInput,
+  SubmittedPick,
+} from './picking';
 import {
   commandConflict,
   invalidCommand,
@@ -31,6 +37,7 @@ type CommandRow = {
   command_id: string;
   task_id: string;
   action: 'create' | 'confirm';
+  payload_fingerprint: string | null;
   result: Record<string, unknown>;
 };
 
@@ -76,7 +83,8 @@ export class PickingService {
     }
 
     return this.db.withTransaction(async (client) => {
-      const replay = await this.replayCommand(client, commandId, 'create');
+      const fingerprint = this.fingerprintCommand({ action: 'create' });
+      const replay = await this.replayCommand(client, commandId, 'create', fingerprint);
       if (replay) {
         return replay;
       }
@@ -107,7 +115,7 @@ export class PickingService {
         status: task.status,
         replayed: false,
       };
-      await this.insertCommand(client, commandId, task.id, 'create', result);
+      await this.insertCommand(client, commandId, task.id, 'create', fingerprint, result);
       return result;
     });
   }
@@ -120,7 +128,8 @@ export class PickingService {
     const picks = this.parsePicks(body.picks);
 
     return this.db.withTransaction(async (client) => {
-      const replay = await this.replayCommand(client, commandId, 'confirm', taskId);
+      const fingerprint = this.fingerprintCommand({ action: 'confirm', taskId, picks });
+      const replay = await this.replayCommand(client, commandId, 'confirm', fingerprint, taskId);
       if (replay) {
         return replay;
       }
@@ -186,7 +195,7 @@ export class PickingService {
            WHERE id = $1`,
           [task.id, result.exceptionCode, result.exceptionMessage, JSON.stringify(result)],
         );
-        await this.insertCommand(client, commandId, task.id, 'confirm', result);
+        await this.insertCommand(client, commandId, task.id, 'confirm', fingerprint, result);
         return result;
       }
 
@@ -268,7 +277,7 @@ export class PickingService {
          WHERE id = $1`,
         [task.id, JSON.stringify(result)],
       );
-      await this.insertCommand(client, commandId, task.id, 'confirm', result);
+      await this.insertCommand(client, commandId, task.id, 'confirm', fingerprint, result);
       return result;
     });
   }
@@ -552,21 +561,31 @@ export class PickingService {
     );
   }
 
+  private fingerprintCommand(input: PickCommandFingerprintInput): string {
+    return createHash('sha256').update(canonicalizePickCommand(input)).digest('hex');
+  }
+
   private async replayCommand(
     client: PoolClient,
     commandId: string,
     action: CommandRow['action'],
+    fingerprint: string,
     taskId?: string,
   ): Promise<Record<string, unknown> | null> {
     const existing = await client.query<CommandRow>(
-      `SELECT command_id, task_id, action, result FROM picking_commands WHERE command_id = $1`,
+      `SELECT command_id, task_id, action, payload_fingerprint, result
+       FROM picking_commands WHERE command_id = $1`,
       [commandId],
     );
     const row = existing.rows[0];
     if (!row) {
       return null;
     }
-    if (row.action !== action || (taskId && row.task_id !== taskId)) {
+    if (
+      row.action !== action ||
+      (taskId && row.task_id !== taskId) ||
+      row.payload_fingerprint !== fingerprint
+    ) {
       throw commandConflict();
     }
     return { ...row.result, replayed: true };
@@ -607,13 +626,14 @@ export class PickingService {
     commandId: string,
     taskId: string,
     action: CommandRow['action'],
+    fingerprint: string,
     result: Record<string, unknown>,
   ): Promise<void> {
     try {
       await client.query(
-        `INSERT INTO picking_commands (command_id, task_id, action, result)
-         VALUES ($1, $2, $3, $4::jsonb)`,
-        [commandId, taskId, action, JSON.stringify(result)],
+        `INSERT INTO picking_commands (command_id, task_id, action, payload_fingerprint, result)
+         VALUES ($1, $2, $3, $4, $5::jsonb)`,
+        [commandId, taskId, action, fingerprint, JSON.stringify(result)],
       );
     } catch (error) {
       const pgError = error as { code?: string };

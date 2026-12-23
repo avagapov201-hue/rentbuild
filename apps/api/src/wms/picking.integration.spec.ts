@@ -378,4 +378,89 @@ describe('synthetic fbs picking', () => {
     expect(afterFirst.operations.filter((row) => row.type === 'pick')).toHaveLength(2);
     expect(await qtyAt(SYNTHETIC.skuId, SYNTHETIC.packLocationId)).toBe(SYNTHETIC.pickOrderSku1Qty);
   });
+
+  it('returns 409 when the same confirm commandId is reused with different picks', async () => {
+    await reservePickOrder();
+    const taskId = await currentTaskId();
+    const payload = { commandId: 'cmd-pick-replay-mismatch', picks: fullPicks() };
+
+    const first = await request(app.getHttpServer())
+      .post(`/picks/${taskId}/confirm`)
+      .send(payload)
+      .expect(201);
+    expect(first.body.replayed).toBe(false);
+    const afterFirst = await snapshot();
+
+    const mismatch = await request(app.getHttpServer())
+      .post(`/picks/${taskId}/confirm`)
+      .send({
+        commandId: payload.commandId,
+        picks: [
+          {
+            skuCode: SYNTHETIC.skuCode,
+            locationCode: SYNTHETIC.pickLocationACode,
+            qty: SYNTHETIC.pickOrderSku1Qty - 1,
+          },
+          {
+            skuCode: SYNTHETIC.sku2Code,
+            locationCode: SYNTHETIC.pickLocationACode,
+            qty: SYNTHETIC.pickOrderSku2Qty,
+          },
+        ],
+      })
+      .expect(409);
+
+    expect(mismatch.body.error).toBe('command_conflict');
+    expect(await snapshot()).toEqual(afterFirst);
+    expect(afterFirst.operations.filter((row) => row.type === 'pick')).toHaveLength(2);
+    expect(await qtyAt(SYNTHETIC.skuId, SYNTHETIC.packLocationId)).toBe(SYNTHETIC.pickOrderSku1Qty);
+
+    const replay = await request(app.getHttpServer())
+      .post(`/picks/${taskId}/confirm`)
+      .send(payload)
+      .expect(201);
+    expect(replay.body.replayed).toBe(true);
+    expect(await snapshot()).toEqual(afterFirst);
+  });
+
+  it('returns 409 when a shortage commandId is reused with different picks', async () => {
+    await reservePickOrder();
+    const taskId = await currentTaskId();
+    const shortagePayload = {
+      commandId: 'cmd-pick-short-mismatch',
+      picks: [
+        {
+          skuCode: SYNTHETIC.skuCode,
+          locationCode: SYNTHETIC.pickLocationACode,
+          qty: SYNTHETIC.pickOrderSku1Qty - 1,
+        },
+        {
+          skuCode: SYNTHETIC.sku2Code,
+          locationCode: SYNTHETIC.pickLocationACode,
+          qty: SYNTHETIC.pickOrderSku2Qty,
+        },
+      ],
+    };
+
+    await request(app.getHttpServer())
+      .post(`/picks/${taskId}/confirm`)
+      .send(shortagePayload)
+      .expect(201);
+    const afterShortage = await snapshot();
+
+    const mismatch = await request(app.getHttpServer())
+      .post(`/picks/${taskId}/confirm`)
+      .send({ commandId: shortagePayload.commandId, picks: fullPicks() })
+      .expect(409);
+    expect(mismatch.body.error).toBe('command_conflict');
+    expect(await snapshot()).toEqual(afterShortage);
+
+    const replay = await request(app.getHttpServer())
+      .post(`/picks/${taskId}/confirm`)
+      .send(shortagePayload)
+      .expect(201);
+    expect(replay.body.replayed).toBe(true);
+    expect(replay.body.status).toBe('exception');
+    expect(await snapshot()).toEqual(afterShortage);
+  });
 });
