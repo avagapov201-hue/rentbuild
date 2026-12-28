@@ -1,5 +1,12 @@
 import { useEffect, useState, type FormEvent } from 'react';
+import CurrentPickFlow, { type ConfirmPickResult } from './CurrentPickFlow';
 import { createCommandId } from './command-id';
+import {
+  findShortageLines,
+  flattenPickAllocations,
+  interpretPickConfirmResponse,
+  type PickDraft,
+} from './current-pick';
 
 type ShipmentResponse = {
   warehouse: { code: string; name: string };
@@ -61,6 +68,7 @@ type OperationsResponse = {
 };
 
 type PickCurrentResponse = {
+  warehouse?: { code: string; name: string };
   packLocation: { code: string; name: string };
   pickable: boolean;
   order: {
@@ -77,6 +85,7 @@ type PickCurrentResponse = {
   task: {
     id: string;
     status: string;
+    exceptionCode?: string | null;
     exceptionMessage: string | null;
   } | null;
 };
@@ -117,9 +126,6 @@ export default function App() {
   const [operations, setOperations] = useState<OperationsResponse['items']>([]);
   const [replenishment, setReplenishment] = useState<ReplenishmentResponse | null>(null);
   const [pickData, setPickData] = useState<PickCurrentResponse | null>(null);
-  const [pickInputs, setPickInputs] = useState<
-    Array<{ skuCode: string; locationCode: string; qty: string }>
-  >([]);
   const [actualQty, setActualQty] = useState('');
   const [reserveResult, setReserveResult] = useState('');
   const [message, setMessage] = useState('');
@@ -142,15 +148,6 @@ export default function App() {
     setOperations(operationsBody.items);
     setReplenishment(replenishmentBody);
     setPickData(pickBody);
-    setPickInputs(
-      pickBody.order.lines.flatMap((line) =>
-        line.allocations.map((allocation) => ({
-          skuCode: line.sku.code,
-          locationCode: allocation.locationCode,
-          qty: String(allocation.qty),
-        })),
-      ),
-    );
   }
 
   useEffect(() => {
@@ -278,9 +275,12 @@ export default function App() {
     }
   }
 
-  async function onConfirmPick() {
+  async function onConfirmPick(
+    picks: PickDraft[],
+    commandId: string,
+  ): Promise<ConfirmPickResult> {
     if (!pickData?.task) {
-      return;
+      return { ok: false, message: 'Задание отбора недоступно' };
     }
     setBusy(true);
     setError('');
@@ -289,30 +289,40 @@ export default function App() {
       const result = await readJson<{
         status: string;
         moved: boolean;
+        exceptionCode?: string | null;
         exceptionMessage?: string | null;
       }>(
         await fetch(`${apiBase}/picks/${pickData.task.id}/confirm`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            commandId: createCommandId(),
-            picks: pickInputs.map((item) => ({
-              skuCode: item.skuCode,
-              locationCode: item.locationCode,
-              qty: Number(item.qty),
-            })),
+            commandId,
+            picks,
           }),
         }),
       );
-      setMessage(
-        result.moved
-          ? `Полный отбор проведён в ${pickData.packLocation.code}`
-          : result.exceptionMessage ?? 'Отбор отклонён',
+      const shortageLines = findShortageLines(
+        picks,
+        flattenPickAllocations(pickData.order.lines),
       );
+      const interpretation = interpretPickConfirmResponse(result, shortageLines);
+      if (interpretation.kind === 'full') {
+        setMessage(`Полный отбор проведён в ${pickData.packLocation.code}`);
+        await refresh();
+        return { ok: true, outcome: 'full' };
+      }
+      if (interpretation.kind === 'shortage') {
+        setMessage(interpretation.message);
+        await refresh();
+        return { ok: true, outcome: 'shortage', message: interpretation.message };
+      }
+      setError(interpretation.message);
       await refresh();
+      return { ok: false, message: interpretation.message };
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Подтверждение отбора отклонено');
-      await refresh().catch(() => undefined);
+      const message = err instanceof Error ? err.message : 'Подтверждение отбора отклонено';
+      setError(message);
+      return { ok: false, message };
     } finally {
       setBusy(false);
     }
@@ -404,6 +414,11 @@ export default function App() {
     <main>
       <h1>RentBuild</h1>
       <p>Тестовая приёмка, размещение, резерв и пополнение отбора</p>
+      <p className="stand-context">
+        {data
+          ? `${data.warehouse.name} · ${data.client.name} · синтетические данные`
+          : 'Синтетические данные стенда'}
+      </p>
 
       {data ? (
         <section>
@@ -480,91 +495,12 @@ export default function App() {
       <section>
         <h2>Отбор FBS-заказа</h2>
         {pickData ? (
-          <>
-            <p>
-              Заказ {pickData.order.code}. Статус: {pickData.order.status}. Packing:{' '}
-              {pickData.packLocation.code}.
-            </p>
-            {pickData.order.lines.map((line) => (
-              <p key={line.sku.code}>
-                SKU {line.sku.code}: запрошено {line.requestedQty} шт., резерв {line.reservedQty} шт.
-                {line.allocations.length > 0
-                  ? ` Ячейки: ${line.allocations
-                      .map((allocation) => `${allocation.locationCode} ${allocation.qty}`)
-                      .join(', ')}.`
-                  : ' Активной allocation нет.'}
-              </p>
-            ))}
-            {pickData.order.status === 'open' ? (
-              <button type="button" onClick={onReservePickOrder} disabled={busy}>
-                Зарезервировать заказ отбора
-              </button>
-            ) : null}
-            {pickData.pickable && pickData.task ? (
-              <form
-                onSubmit={(event) => {
-                  event.preventDefault();
-                  void onConfirmPick();
-                }}
-              >
-                {pickInputs.map((item, index) => (
-                  <p key={`${item.skuCode}-${item.locationCode}`}>
-                    <label>
-                      SKU
-                      <input
-                        value={item.skuCode}
-                        onChange={(event) =>
-                          setPickInputs((current) =>
-                            current.map((row, rowIndex) =>
-                              rowIndex === index ? { ...row, skuCode: event.target.value } : row,
-                            ),
-                          )
-                        }
-                      />
-                    </label>{' '}
-                    <label>
-                      Ячейка
-                      <input
-                        value={item.locationCode}
-                        onChange={(event) =>
-                          setPickInputs((current) =>
-                            current.map((row, rowIndex) =>
-                              rowIndex === index
-                                ? { ...row, locationCode: event.target.value }
-                                : row,
-                            ),
-                          )
-                        }
-                      />
-                    </label>{' '}
-                    <label>
-                      Количество
-                      <input
-                        inputMode="numeric"
-                        value={item.qty}
-                        onChange={(event) =>
-                          setPickInputs((current) =>
-                            current.map((row, rowIndex) =>
-                              rowIndex === index ? { ...row, qty: event.target.value } : row,
-                            ),
-                          )
-                        }
-                      />
-                    </label>
-                  </p>
-                ))}
-                <button type="submit" disabled={busy}>
-                  Подтвердить полный отбор
-                </button>
-              </form>
-            ) : null}
-            {pickData.task?.status === 'exception' ? (
-              <p className="error">{pickData.task.exceptionMessage}</p>
-            ) : null}
-            {pickData.order.status === 'ready_to_pack' ? (
-              <p>Заказ готов к упаковке в {pickData.packLocation.code}. Упаковка не запускается.</p>
-            ) : null}
-          </>
+          <CurrentPickFlow
+            pickData={pickData}
+            busy={busy}
+            onReserve={onReservePickOrder}
+            onConfirm={onConfirmPick}
+          />
         ) : (
           <p>Загрузка задания отбора…</p>
         )}

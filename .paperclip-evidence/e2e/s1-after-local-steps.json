@@ -1,0 +1,255 @@
+{
+  "label": "s1-after-local-steps",
+  "pick": {
+    "status": 200,
+    "body": {
+      "warehouse": {
+        "code": "WH-TEST",
+        "name": "Тестовый склад"
+      },
+      "packLocation": {
+        "code": "PACK-01",
+        "name": "Упаковка PACK-01"
+      },
+      "pickable": true,
+      "order": {
+        "id": "abababab-abab-4aba-8aba-abababababab",
+        "code": "FBS-PICK-001",
+        "status": "reserved",
+        "lines": [
+          {
+            "id": "acacacac-acac-4aca-8aca-acacacacacac",
+            "sku": {
+              "id": "44444444-4444-4444-8444-444444444444",
+              "code": "SKU-TEST-001",
+              "name": "Тестовый товар"
+            },
+            "requestedQty": 4,
+            "reservedQty": 4,
+            "allocations": [
+              {
+                "locationCode": "LOC-PICK-A",
+                "qty": 4
+              }
+            ]
+          },
+          {
+            "id": "adadadad-adad-4ada-8ada-adadadadadad",
+            "sku": {
+              "id": "45454545-4545-4545-8545-454545454545",
+              "code": "SKU-TEST-002",
+              "name": "Тестовый товар 2"
+            },
+            "requestedQty": 2,
+            "reservedQty": 2,
+            "allocations": [
+              {
+                "locationCode": "LOC-PICK-A",
+                "qty": 2
+              }
+            ]
+          }
+        ]
+      },
+      "task": {
+        "id": "6e9b41a4-0e5e-4021-8f75-d6e852ec2f8a",
+        "status": "open",
+        "exceptionCode": null,
+        "exceptionMessage": null
+      }
+    }
+  },
+  "stock": {
+    "status": 200,
+    "body": {
+      "items": [
+        {
+          "skuCode": "SKU-TEST-002",
+          "skuName": "Тестовый товар 2",
+          "locationCode": "LOC-HOLD",
+          "locationName": "HOLD",
+          "locationKind": "hold",
+          "qty": 0,
+          "reservedQty": 0,
+          "availableQty": 0
+        },
+        {
+          "skuCode": "SKU-TEST-001",
+          "skuName": "Тестовый товар",
+          "locationCode": "LOC-HOLD",
+          "locationName": "HOLD",
+          "locationKind": "hold",
+          "qty": 0,
+          "reservedQty": 0,
+          "availableQty": 0
+        },
+        {
+          "skuCode": "SKU-TEST-001",
+          "skuName": "Тестовый товар",
+          "locationCode": "LOC-PICK-A",
+          "locationName": "Отбор A",
+          "locationKind": "pick",
+          "qty": 6,
+          "reservedQty": 4,
+          "availableQty": 2
+        },
+        {
+          "skuCode": "SKU-TEST-002",
+          "skuName": "Тестовый товар 2",
+          "locationCode": "LOC-PICK-A",
+          "locationName": "Отбор A",
+          "locationKind": "pick",
+          "qty": 4,
+          "reservedQty": 2,
+          "availableQty": 2
+        },
+        {
+          "skuCode": "SKU-TEST-002",
+          "skuName": "Тестовый товар 2",
+          "locationCode": "LOC-PICK-B",
+          "locationName": "Отбор B",
+          "locationKind": "pick",
+          "qty": 0,
+          "reservedQty": 0,
+          "availableQty": 0
+        },
+        {
+          "skuCode": "SKU-TEST-001",
+          "skuName": "Тестовый товар",
+          "locationCode": "LOC-PICK-B",
+          "locationName": "Отбор B",
+          "locationKind": "pick",
+          "qty": 0,
+          "reservedQty": 0,
+          "availableQty": 0
+        },
+        {
+          "skuCode": "SKU-TEST-002",
+          "skuName": "Тестовый товар 2",
+          "locationCode": "LOC-PICK-C",
+          "locationName": "Отбор C",
+          "locationKind": "pick",
+          "qty": 0,
+          "reservedQty": 0,
+          "availableQty": 0
+        },
+        {
+          "skuCode": "SKU-TEST-001",
+          "skuName": "Тестовый товар",
+          "locationCode": "LOC-PICK-C",
+          "locationName": "Отбор C",
+          "locationKind": "pick",
+          "qty": 0,
+          "reservedQty": 0,
+          "availableQty": 0
+        },
+        {
+          "skuCode": "SKU-TEST-001",
+          "skuName": "Тестовый товар",
+          "locationCode": "LOC-QUARANTINE",
+          "locationName": "Карантин",
+          "locationKind": "quarantine",
+          "qty": 0,
+          "reservedQty": 0,
+          "availableQty": 0
+        },
+        {
+          "skuCode": "SKU-TEST-002",
+          "skuName": "Тестовый товар 2",
+          "locationCode": "LOC-QUARANTINE",
+          "locationName": "Карантин",
+          "locationKind": "quarantine",
+          "qty": 0,
+          "reservedQty": 0,
+          "availableQty": 0
+        },
+        {
+          "skuCode": "SKU-TEST-001",
+          "skuName": "Тестовый товар",
+          "locationCode": "LOC-RECEIVING",
+          "locationName": "Приёмка",
+          "locationKind": "receiving",
+          "qty": 0,
+          "reservedQty": 0,
+          "availableQty": 0
+        },
+        {
+          "skuCode": "SKU-TEST-002",
+          "skuName": "Тестовый товар 2",
+          "locationCode": "LOC-RECEIVING",
+          "locationName": "Приёмка",
+          "locationKind": "receiving",
+          "qty": 0,
+          "reservedQty": 0,
+          "availableQty": 0
+        },
+        {
+          "skuCode": "SKU-TEST-002",
+          "skuName": "Тестовый товар 2",
+          "locationCode": "LOC-STORAGE-A",
+          "locationName": "Хранение A",
+          "locationKind": "storage",
+          "qty": 0,
+          "reservedQty": 0,
+          "availableQty": 0
+        },
+        {
+          "skuCode": "SKU-TEST-001",
+          "skuName": "Тестовый товар",
+          "locationCode": "LOC-STORAGE-A",
+          "locationName": "Хранение A",
+          "locationKind": "storage",
+          "qty": 0,
+          "reservedQty": 0,
+          "availableQty": 0
+        },
+        {
+          "skuCode": "SKU-TEST-002",
+          "skuName": "Тестовый товар 2",
+          "locationCode": "LOC-STORAGE-B",
+          "locationName": "Хранение B",
+          "locationKind": "storage",
+          "qty": 0,
+          "reservedQty": 0,
+          "availableQty": 0
+        },
+        {
+          "skuCode": "SKU-TEST-001",
+          "skuName": "Тестовый товар",
+          "locationCode": "LOC-STORAGE-B",
+          "locationName": "Хранение B",
+          "locationKind": "storage",
+          "qty": 0,
+          "reservedQty": 0,
+          "availableQty": 0
+        },
+        {
+          "skuCode": "SKU-TEST-001",
+          "skuName": "Тестовый товар",
+          "locationCode": "PACK-01",
+          "locationName": "Упаковка PACK-01",
+          "locationKind": "pack",
+          "qty": 0,
+          "reservedQty": 0,
+          "availableQty": 0
+        },
+        {
+          "skuCode": "SKU-TEST-002",
+          "skuName": "Тестовый товар 2",
+          "locationCode": "PACK-01",
+          "locationName": "Упаковка PACK-01",
+          "locationKind": "pack",
+          "qty": 0,
+          "reservedQty": 0,
+          "availableQty": 0
+        }
+      ]
+    }
+  },
+  "operations": {
+    "status": 200,
+    "body": {
+      "items": []
+    }
+  }
+}

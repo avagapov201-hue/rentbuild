@@ -1,0 +1,117 @@
+{
+  "scenario": "s1-full-pick",
+  "startedAt": "2026-12-28T12:05:17.665Z",
+  "web": "http://127.0.0.1:5174",
+  "api": "http://127.0.0.1:3001",
+  "passed": true,
+  "openStatus": "open",
+  "reservedStatus": "reserved",
+  "rawConfirm": {
+    "httpStatus": 201,
+    "status": "ready_to_pack",
+    "moved": true,
+    "exceptionCode": null
+  },
+  "postconditions": {
+    "orderStatus": "ready_to_pack",
+    "pickable": false,
+    "packSku1": 4,
+    "packSku2": 2,
+    "pickSku1": 2,
+    "pickSku2": 2,
+    "pickOps": 2
+  },
+  "twoConfirm": {
+    "localStepButtonsDoNotPost": true,
+    "secondConfirmRequired": true,
+    "unpostedNotice": true,
+    "localDrafts": [
+      "LOC-PICK-A · SKU-TEST-001 · 4 шт. Движение: не проведено.",
+      "LOC-PICK-A · SKU-TEST-002 · 2 шт. Движение: не проведено."
+    ]
+  },
+  "responsive": {
+    "mobileOpen": {
+      "innerWidth": 390,
+      "innerHeight": 844,
+      "scrollWidth": 390,
+      "overflowX": false,
+      "pickFlowColumns": "324px",
+      "pickFlowDisplay": "grid",
+      "buttons": [
+        {
+          "text": "Зарезервировать заказ отбора",
+          "width": 324,
+          "height": 44,
+          "visible": true
+        }
+      ]
+    },
+    "desktopOpen": {
+      "innerWidth": 1440,
+      "innerHeight": 900,
+      "scrollWidth": 1440,
+      "overflowX": false,
+      "pickFlowColumns": "509.516px 560.484px",
+      "pickFlowDisplay": "grid",
+      "buttons": [
+        {
+          "text": "Зарезервировать заказ отбора",
+          "width": 510,
+          "height": 44,
+          "visible": true
+        }
+      ]
+    },
+    "mobileReady": {
+      "innerWidth": 390,
+      "innerHeight": 844,
+      "scrollWidth": 390,
+      "overflowX": false,
+      "pickFlowColumns": "324px",
+      "pickFlowDisplay": "grid",
+      "buttons": []
+    },
+    "desktopReady": {
+      "innerWidth": 1440,
+      "innerHeight": 900,
+      "scrollWidth": 1440,
+      "overflowX": false,
+      "pickFlowColumns": "509.516px 560.484px",
+      "pickFlowDisplay": "grid",
+      "buttons": []
+    }
+  },
+  "uiReadyText": true,
+  "confirms": [
+    {
+      "httpStatus": 201,
+      "body": {
+        "commandId": "f11cfc17-452b-4247-aca8-ffd307dd22ce",
+        "type": "confirm",
+        "taskId": "6e9b41a4-0e5e-4021-8f75-d6e852ec2f8a",
+        "orderId": "abababab-abab-4aba-8aba-abababababab",
+        "orderCode": "FBS-PICK-001",
+        "status": "ready_to_pack",
+        "packLocationCode": "PACK-01",
+        "movements": [
+          {
+            "skuCode": "SKU-TEST-001",
+            "fromLocationCode": "LOC-PICK-A",
+            "toLocationCode": "PACK-01",
+            "qty": 4
+          },
+          {
+            "skuCode": "SKU-TEST-002",
+            "fromLocationCode": "LOC-PICK-A",
+            "toLocationCode": "PACK-01",
+            "qty": 2
+          }
+        ],
+        "moved": true,
+        "replayed": false
+      }
+    }
+  ],
+  "finishedAt": "2026-12-28T12:05:21.382Z"
+}

@@ -1,0 +1,95 @@
+{
+  "scenario": "s2-shortage-moved-false",
+  "startedAt": "2026-12-28T12:05:48.674Z",
+  "web": "http://127.0.0.1:5174",
+  "api": "http://127.0.0.1:3001",
+  "passed": true,
+  "rawConfirm": {
+    "httpStatus": 201,
+    "status": "exception",
+    "moved": false,
+    "exceptionCode": "pick_shortage",
+    "exceptionMessage": "Недобор: строка отклонена целиком, резерв сохранён, задание переведено в исключение."
+  },
+  "ui": {
+    "notice": [
+      "Недобор сообщён: 3 из 4; 1 из 2; движение проблемной строки не проведено; резерв активен; задание в исключении. Недобор: строка отклонена целиком, резерв сохранён, задание переведено в исключение.",
+      "Недобор сообщён: 3 из 4; 1 из 2; движение проблемной строки не проведено; резерв активен; задание в исключении. Недобор: строка отклонена целиком, резерв сохранён, задание переведено в исключение."
+    ],
+    "errors": [
+      "Недобор: строка отклонена целиком, резерв сохранён, задание переведено в исключение."
+    ],
+    "ux": {
+      "shortageButtonCount": 1,
+      "shortageParagraphCount": 2,
+      "shortageButtonTexts": [
+        "Сообщить о недоборе"
+      ],
+      "shortageParagraphTexts": [
+        "Сообщить о недоборе: 3 из 4",
+        "Сообщить о недоборе: 1 из 2"
+      ]
+    }
+  },
+  "postconditions": {
+    "orderStatus": "reserved",
+    "taskStatus": "exception",
+    "exceptionCode": "pick_shortage",
+    "pickable": true,
+    "packSku1": 0,
+    "packSku2": 0,
+    "pickSku1": 6,
+    "pickSku2": 4,
+    "pickOps": 0,
+    "reservedPick1": 4,
+    "reservedPick2": 2
+  },
+  "reservedBefore": {
+    "pick1": 6,
+    "pick2": 4
+  },
+  "reload": {
+    "detailsUnavailable": true,
+    "stillException": true,
+    "noReadyToPack": true,
+    "noShortageButton": true,
+    "bodyExcerpt": "RentBuild\n\nТестовая приёмка, размещение, резерв и пополнение отбора\n\nТестовый склад · Тестовый клиент · синтетические данные\n\nПоставка INB-TEST-001\n\nСклад: Тестовый склад. Клиент: Тестовый клиент. Оператор: Тестовый оператор.\n\nSKU SKU-TEST-001: ожидается 10 шт.\n\nСтатус: prepared. Приёмка: Приёмка. Хранение: Хранение A.\n\nФактическое количество\nПодтвердить приёмку\nТестовый заказ\n\nЗаказ FBS-TEST-001. Статус: open.\n\nСтрока SKU SKU-TEST-001: запрошено 4 шт.\n\nРезультат резерва: резерв ещё не создан.\n\nОставшийся доступный остаток: 2 шт.\n\nЗарезервировать 4 шт.\nОтбор FBS-заказа\n\nЗаказ FBS-PICK-001. Статус: reserved. Packing: PACK-01.\n\nSKU SKU-TEST-001: запрошено 4 шт., резерв 4 шт. Ячейки: LOC-PICK-A 4.\n\nSKU SKU-TEST-002: запрошено 2 шт., резерв 2 шт. Ячейки: LOC-PICK-A 2.\n\nНедобор: строка отклонена целиком, резерв сохранён, задание переведено в исключение.\n\nДетали недобора и история строк недоступны после обновления.\n\nУпаковка и отгрузка в этом срезе недоступны.\n\nПополнение ячейки отбора\n\nSKU SKU-TEST-001. Режим: below_min. Цель: 10 шт.\n\nСоздать задание пополнения\n\nЗаданий пополнения пока нет.\n\nОстаток по локациям\nSKU\tЛокация\tКол-во\tРезерв\tДоступно\nSKU-TEST-002\tHOLD (LOC-HOLD)\t0\t0\t0\nSKU-TEST-001\tHOLD (LOC-HOLD)\t0\t0\t0\nSKU-TEST-001\tОтбор A (LOC-PICK-A)\t6\t4\t2\nSKU-TEST-002\tОтбор A (LOC-PICK-A)\t4\t2\t2\nSKU-TEST-002\tОтбор B (LOC-PICK-B)\t0\t0\t0\nSKU-TEST-001\tОтбор B (LOC-PICK-B)\t0\t0\t0\nSKU-TEST-002\tОтбор C (LOC-PICK-C)\t0\t0\t0\nSKU-TEST-001\tОтбор C (LOC-PICK-C)\t0\t0\t0\nSKU-TEST-001\tКарантин (LOC-QUARANTINE)\t0\t0\t0\nSKU-TEST-002\tКарантин (LOC-QUARANTINE)\t0\t0\t0\nSKU-TEST-001\tПриёмка (LOC-RECEIVING)\t0\t0\t0\nSKU-TEST-002\tПриёмка (LOC-RECEIVING)\t0\t0\t0\nSKU-TEST-002\tХранение A (LOC-STORAGE-A)\t0\t0\t0\nSKU-TEST-001\tХранение A (LOC-STORAGE-A)\t0\t0\t0\nSKU-TEST-002\tХранение B (LOC-STORAGE-B)\t0\t0\t0\nSKU-TEST-001\tХранение B (LOC-STORAGE-B)\t0\t0\t0\nSKU-TEST-001\tУпаковка PACK-01 (PACK-01)\t0\t0\t0\nSKU-TEST-002\tУпаковка PACK-01 (PACK-01)\t0\t0\t0\nЖурнал подтверждённых операций\n\nПодтверждённых операций пока нет.",
+    "responsive": {
+      "mobileReload": {
+        "innerWidth": 390,
+        "innerHeight": 844,
+        "scrollWidth": 390,
+        "overflowX": false,
+        "pickFlowColumns": "324px",
+        "pickFlowDisplay": "grid",
+        "buttons": []
+      },
+      "desktopReload": {
+        "innerWidth": 1440,
+        "innerHeight": 900,
+        "scrollWidth": 1440,
+        "overflowX": false,
+        "pickFlowColumns": "509.516px 560.484px",
+        "pickFlowDisplay": "grid",
+        "buttons": []
+      }
+    }
+  },
+  "confirms": [
+    {
+      "httpStatus": 201,
+      "body": {
+        "commandId": "57e312a1-25e7-49b1-b546-9c7481400b4b",
+        "type": "confirm",
+        "taskId": "6686fdf3-055e-4c9e-9774-f52fbd60d9e6",
+        "orderId": "abababab-abab-4aba-8aba-abababababab",
+        "status": "exception",
+        "exceptionCode": "pick_shortage",
+        "exceptionMessage": "Недобор: строка отклонена целиком, резерв сохранён, задание переведено в исключение.",
+        "moved": false,
+        "replayed": false
+      }
+    }
+  ],
+  "finishedAt": "2026-12-28T12:05:57.260Z"
+}
